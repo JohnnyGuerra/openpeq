@@ -72,9 +72,24 @@ import {
   computeCompositeResponseWasm,
   parseAnyPresetWasm,
   fitMeasurementToTargetWasm,
+  fitMeasurementWithOptionsWasm,
   generateEqualizer314ConfigWasm,
   wasm,
 } from "./modules/wasm_engine.js";
+
+import {
+  resolveAxisLock,
+  adjustBandQ,
+  toggleBandEnabled,
+  interpolateCurveAtFreq,
+  computeHardwareRealizationStats,
+  attachHandleEnhancements,
+  attachGraphCursorReadout,
+  attachAxisPreviewInteraction,
+} from "./modules/graph_controller.js";
+
+import { createAudioAuditionController } from "./modules/audio_audition.js";
+import { IEM_IMPEDANCE_PRESETS, computeImpedanceShiftDb } from "./modules/impedance_sim.js";
 
 export function escapeHtml(str) {
   if (str === null || str === undefined) return "";
@@ -230,15 +245,32 @@ let connectedHidDevice = null;
 let connectedDeviceProfile = null;
 let isDemoMode = false;
 let isConexantBlocked = false;
-let isApplyingToDevice = false;
-let pendingAutoApply = false;
 let guardTable = null; // the single source of truth; null until it can be read
 let isRebootingPostCommit = false;
+let isApplyingToDevice = false;
+let pendingAutoApply = false;
 let autoApplyTimer = null;
 let activeDragIndex = null;
+let dragStartX = 0;
+let dragStartY = 0;
+let dragAxisLock = null;
+let activeMobileBandIndex = 0;
 let activeHardwareBands = 5; // 5 for KTMicro KT02H20, 9 for Moondrop FreeDSP
 let macroState = { bass: 0.0, earGain: 0.0, treble: 0.0 };
 let macroBaselineBands = null;
+let lastRawMeasurementText = null;
+let lastRawMeasurementName = null;
+let lastRenderedCurve = { freqs: [], gains: [] };
+
+const audioAudition = createAudioAuditionController({
+  getPreset: () => currentPreset,
+  isHardwareConnected: () => Boolean(connectedHidDevice && !isConexantBlocked),
+  isDemoMode: () => isDemoMode,
+  getVolume: () => {
+    const sliderVol = document.getElementById("sliderToneVol");
+    return sliderVol ? parseFloat(sliderVol.value) || 0.03 : 0.03;
+  },
+});
 
 function resetMacroControls(newBaselineBands = null) {
   macroState = { bass: 0.0, earGain: 0.0, treble: 0.0 };
@@ -452,17 +484,19 @@ function renderCurve() {
   const frequencies = generateLogFrequencies(220);
   const baseResponses = computeCompositeResponseWasm(currentPreset.bands, frequencies);
   const responses = baseResponses.map((v) => v + Number(currentPreset.preamp || 0.0));
+  lastRenderedCurve = { freqs: frequencies, gains: responses };
 
   let rmsDiff = 0.0;
   let maxDelta = 0.0;
   let maxDeltaFreq = 1000.0;
+  let refResponses = null;
   const selTolerance = document.getElementById("selPreferenceTolerance");
   const preferenceToleranceDb = selTolerance ? parseFloat(selTolerance.value) || 2.0 : 2.0;
 
   if (referenceTargetCurve && referenceTargetCurve.bands && referenceTargetCurve.bands.length > 0) {
     const refPreamp = referenceTargetCurve.preamp !== undefined ? referenceTargetCurve.preamp : currentPreset.preamp;
     const baseRefResponses = computeCompositeResponseWasm(referenceTargetCurve.bands, frequencies);
-    const refResponses = baseRefResponses.map((v) => v + Number(refPreamp || 0.0));
+    refResponses = baseRefResponses.map((v) => v + Number(refPreamp || 0.0));
 
     let sumSq = 0.0;
     let inBoundsCount = 0;
@@ -559,6 +593,28 @@ function renderCurve() {
     }
   }
 
+  // Hardware Realization & Headroom Warning Badge
+  const realizationBadge = document.getElementById("realizationWarningBadge");
+  if (realizationBadge) {
+    const activeEntry = entryFor(connectedHidDevice);
+    const hasNoPregain = Boolean(activeEntry && (activeEntry.quirks || []).includes("noPregain"));
+    const realizationStats = computeHardwareRealizationStats(
+      refResponses || [],
+      hasNoPregain ? baseResponses : responses,
+      currentPreset.bands,
+      hasNoPregain
+    );
+    if (realizationStats.headroomWarning) {
+      realizationBadge.style.display = "inline-flex";
+      realizationBadge.textContent = `⚠️ Unity-Gain DAC Clip Risk (+${realizationStats.peakGainDb.toFixed(1)} dB)`;
+    } else if (refResponses) {
+      realizationBadge.style.display = "inline-flex";
+      realizationBadge.textContent = `Realization RMS: ${realizationStats.rmsDb.toFixed(2)} dB`;
+    } else {
+      realizationBadge.style.display = "none";
+    }
+  }
+
   // Headroom Clipping Guard Check
   const btnNormalize = document.getElementById("btnNormalizeHeadroom");
   const headroom = calculateHeadroomStatus(currentPreset.bands);
@@ -584,6 +640,39 @@ function renderCurve() {
   curvePath.setAttribute("class", "curve-path");
   svg.appendChild(curvePath);
 
+  // 3a. Optional Output-Impedance Interaction Simulation Overlay (Read-Only, Never Flashed)
+  const chkOverlayImpedance = document.getElementById("chkOverlayImpedance");
+  const selImpedancePreset = document.getElementById("selImpedancePreset");
+  const sliderOutputZ = document.getElementById("sliderOutputZ");
+  const lblImpedanceSwing = document.getElementById("lblImpedanceSwing");
+  if (selImpedancePreset || sliderOutputZ || chkOverlayImpedance) {
+    const zPresetKey = selImpedancePreset?.value || "single_dd_flat";
+    const outputZ = sliderOutputZ ? parseFloat(sliderOutputZ.value) || 0.0 : 0.0;
+    const shifts = computeImpedanceShiftDb(frequencies, outputZ, zPresetKey);
+    if (lblImpedanceSwing && shifts.length > 0) {
+      let minS = Infinity;
+      let maxS = -Infinity;
+      for (let i = 0; i < shifts.length; i++) {
+        if (shifts[i] < minS) minS = shifts[i];
+        if (shifts[i] > maxS) maxS = shifts[i];
+      }
+      const swing = maxS - minS;
+      lblImpedanceSwing.textContent = `Swing: ${swing.toFixed(2)} dB`;
+    }
+    if (chkOverlayImpedance?.checked && shifts.length === frequencies.length) {
+      let simPathD = "";
+      frequencies.forEach((f, i) => {
+        const x = xForFreq(f, width);
+        const y = yForDb(responses[i] + shifts[i], height);
+        simPathD += (i === 0 ? "M " : "L ") + x.toFixed(1) + " " + y.toFixed(1) + " ";
+      });
+      const simPath = document.createElementNS("http://www.w3.org/2000/svg", "path");
+      simPath.setAttribute("d", simPathD);
+      simPath.setAttribute("class", "impedance-sim-path");
+      svg.appendChild(simPath);
+    }
+  }
+
   // 3b. Active Tone / Sweep Playhead Vertical Line
   const activeToneFreq = parseFloat(document.getElementById("sliderToneFreq")?.value || "7000");
   const playheadLine = document.createElementNS("http://www.w3.org/2000/svg", "line");
@@ -594,7 +683,7 @@ function renderCurve() {
   playheadLine.setAttribute("y1", 0);
   playheadLine.setAttribute("y2", height);
   playheadLine.setAttribute("class", "tone-playhead-line");
-  playheadLine.style.display = isToneActive ? "block" : "none";
+  playheadLine.style.display = audioAudition.getState().isToneActive ? "block" : "none";
   svg.appendChild(playheadLine);
 
   // 4. Band Control Nodes
@@ -654,6 +743,22 @@ function renderCurve() {
 
     group.addEventListener("mousedown", (e) => startDrag(e, i));
     group.addEventListener("touchstart", (e) => startDragTouch(e, i), { passive: false });
+    attachHandleEnhancements(group, i, {
+      getBand: (idx) => currentPreset.bands[idx] || null,
+      onQChange: (idx, newQ) => {
+        if (!currentPreset.bands[idx]) return;
+        currentPreset.bands[idx].q = newQ;
+        syncBandControls(idx);
+        renderCurve();
+        triggerAutoApply();
+      },
+      onToggleEnabled: (idx) => {
+        if (!currentPreset.bands[idx]) return;
+        syncBandControls(idx);
+        renderCurve();
+        triggerAutoApply();
+      },
+    });
     group.addEventListener("keydown", (e) => {
       const gainStep = e.shiftKey ? 1.0 : 0.2;
       const freqMultiplier = e.shiftKey ? 1.05 : 1.015;
@@ -716,8 +821,13 @@ export function flushDragRender() {
 }
 
 function startDrag(e, index) {
+  if (e.button !== undefined && e.button !== 0) return;
   e.preventDefault();
   activeDragIndex = index;
+  dragStartX = e.clientX;
+  dragStartY = e.clientY;
+  dragAxisLock = null;
+  setActiveMobileBand(index);
   window.addEventListener("mousemove", onDragMove);
   window.addEventListener("mouseup", onDragEnd);
 }
@@ -725,8 +835,11 @@ function startDrag(e, index) {
 function startDragTouch(e, index) {
   e.preventDefault();
   activeDragIndex = index;
+  dragAxisLock = null;
+  setActiveMobileBand(index);
   window.addEventListener("touchmove", onDragTouchMove, { passive: false });
   window.addEventListener("touchend", onDragTouchEnd);
+  window.addEventListener("touchcancel", onDragTouchEnd);
 }
 
 export function onDragMove(e) {
@@ -737,14 +850,24 @@ export function onDragMove(e) {
   const width = rect.width;
   const height = rect.height;
 
+  dragAxisLock = resolveAxisLock(
+    e.clientX - dragStartX,
+    e.clientY - dragStartY,
+    dragAxisLock,
+    Boolean(e.shiftKey)
+  );
+
   const mouseX = Math.max(0, Math.min(width, e.clientX - rect.left));
   const mouseY = Math.max(0, Math.min(height, e.clientY - rect.top));
 
-  const newFreq = Math.round(freqForX(mouseX, width));
-  const newGain = parseFloat((dbForY(mouseY, height) - currentPreset.preamp).toFixed(1));
-
-  currentPreset.bands[activeDragIndex].freq = Math.max(20, Math.min(20000, newFreq));
-  currentPreset.bands[activeDragIndex].gain = Math.max(-12, Math.min(12, newGain));
+  if (dragAxisLock !== "gain") {
+    const newFreq = Math.round(freqForX(mouseX, width));
+    currentPreset.bands[activeDragIndex].freq = Math.max(20, Math.min(20000, newFreq));
+  }
+  if (dragAxisLock !== "freq") {
+    const newGain = parseFloat((dbForY(mouseY, height) - currentPreset.preamp).toFixed(1));
+    currentPreset.bands[activeDragIndex].gain = Math.max(-12, Math.min(12, newGain));
+  }
 
   scheduleDragRender(activeDragIndex);
 }
@@ -774,6 +897,7 @@ export function onDragTouchMove(e) {
 export function onDragEnd() {
   flushDragRender();
   activeDragIndex = null;
+  dragAxisLock = null;
   window.removeEventListener("mousemove", onDragMove);
   window.removeEventListener("mouseup", onDragEnd);
 }
@@ -781,8 +905,10 @@ export function onDragEnd() {
 export function onDragTouchEnd() {
   flushDragRender();
   activeDragIndex = null;
+  dragAxisLock = null;
   window.removeEventListener("touchmove", onDragTouchMove);
   window.removeEventListener("touchend", onDragTouchEnd);
+  window.removeEventListener("touchcancel", onDragTouchEnd);
 }
 
 // ── Flash Wear Levels (shared by the badge and the NVRAM confirm dialog) ──────
@@ -1172,6 +1298,7 @@ async function applyToDevice(commitFlash = false) {
           const stats = recordFlashCommit(connectedHidDevice);
           updateFlashCounterBadge(connectedHidDevice);
           showToast(`${bandCount}-Band PEQ saved to WalkPlay NVRAM (Commit #${stats.total})!${clipHint}`);
+          triggerDelightPrompt();
         } else {
           const tempWritePkt = getWalkplayTempWritePacket();
           if (isDemoMode) {
@@ -1185,90 +1312,92 @@ async function applyToDevice(commitFlash = false) {
         return;
       }
 
-    // Branch 2: Moondrop FreeDSP 9-Band Protocol
-    if (activeHardwareBands === 9 || isMoondropFreeDsp(connectedHidDevice)) {
-      const payload = encodeMoondropReport(currentPreset.bands, currentPreset.preamp, commitFlash);
-      if (isDemoMode) {
-        console.log("[Demo Mode Moondrop 9-Band Tx] 64-byte frame:", payload);
-      } else {
-        await sendSafeHidReport(connectedHidDevice, 0x00, payload);
+      // Branch 2: Moondrop FreeDSP 9-Band Protocol
+      if (activeHardwareBands === 9 || isMoondropFreeDsp(connectedHidDevice)) {
+        const payload = encodeMoondropReport(currentPreset.bands, currentPreset.preamp, commitFlash);
+        if (isDemoMode) {
+          console.log("[Demo Mode Moondrop 9-Band Tx] 64-byte frame:", payload);
+        } else {
+          await sendSafeHidReport(connectedHidDevice, 0x00, payload);
+        }
+        if (commitFlash) {
+          const stats = recordFlashCommit(connectedHidDevice);
+          updateFlashCounterBadge(connectedHidDevice);
+          showToast(`9-Band PEQ saved to Moondrop FreeDSP NVRAM (Commit #${stats.total})!`);
+          triggerDelightPrompt();
+        } else {
+          showToast("9-Band PEQ written to Moondrop FreeDSP live RAM!");
+        }
+        return;
       }
+
+      // Branch 2: KTMicro KT02H20 5-Band Protocol
+      const REPORT_ID = 0x4b;
+      const CMD_WRITE = 0x57;
+      const CMD_COMMIT = 0x53;
+
+      // 1. Enable selected EQ slot (Register 0x24: Slot 0x01-0x04, default 0x03)
+      await sendHidReport(REPORT_ID, 0x24, CMD_WRITE, slotId & 0xff, 0, 0, 0);
+
+      // 2. Write 5 bands
+      for (let i = 0; i < 5; i++) {
+        const b = currentPreset.bands[i] || { type: "PK", freq: 1000, gain: 0, q: 1.0 };
+        const effGain = b.enabled === false ? 0.0 : b.gain;
+        const { regGf, regQ, gfData, qData } = encodeKtMicroBandPackets(i, { ...b, gain: effGain }, compensate2X);
+        await sendHidReport(REPORT_ID, regGf, CMD_WRITE, ...gfData);
+        await sendHidReport(REPORT_ID, regQ, CMD_WRITE, ...qData);
+      }
+
+      // 3. Preamp (Register 0x66 in 0.5 dB steps)
+      // Only write 0x66 when the table says preamp is supported. The table records the noPregain
+      // quirk for devices where writing 0x66 locks out volume control (e.g. Kiwi Ears Allegro Mini).
+      // Note: Always write 0x66 even when preamp is 0.0 dB (preampByte = 0x00) to clear prior digital
+      // attenuation from previous profiles (audit credit: Captain Ødegard, Head-Fi).
+      // Preamp is clamped to [-24.0, +12.0] dB to prevent signed int8 sign inversion/acoustic clipping hazard.
+      const entry = entryFor(connectedHidDevice);
+      if (!(entry && (entry.quirks || []).includes("noPregain"))) {
+        const rawVal = Number(currentPreset.preamp ?? 0.0);
+        const safeVal = Number.isFinite(rawVal) ? rawVal : 0.0;
+        const clampedPreamp = Math.max(-24.0, Math.min(12.0, safeVal));
+        const preampByte = Math.round(clampedPreamp * 2.0) & 0xff;
+        await sendHidReport(REPORT_ID, 0x66, CMD_WRITE, preampByte, 0, 0, 0);
+      }
+
+      // 3b. Hardware DAC reconstruction filter (Register 0x11)
+      // Register 0x11 is a FiiO hardware-DSP feature; writing it on other hardware corrupts volume registers.
+      const isFiio = Boolean(entry) && entry.architecture === "fiio_dsp";
+      const selDac = document.getElementById("selDacFilter");
+      if (selDac && isFiio) {
+        const parsedFilter = parseInt(selDac.value, 10);
+        const filterVal = Number.isNaN(parsedFilter) ? 1 : parsedFilter;
+        await sendKtMicroFilter(connectedHidDevice, filterVal);
+      }
+
+      // 4. NVRAM Flash Commit & Event-Driven Re-Enumeration Watcher
       if (commitFlash) {
+        if (isFiio && slotId !== 3) {
+          showToast("Note: JA11 slots 1, 2, and 4 are read-only factory presets in firmware. Changes will only persist permanently in Slot 3 (USER1).", "warning");
+        }
         const stats = recordFlashCommit(connectedHidDevice);
         updateFlashCounterBadge(connectedHidDevice);
-        showToast(`9-Band PEQ saved to Moondrop FreeDSP NVRAM (Commit #${stats.total})!`);
+        isRebootingPostCommit = true;
+        try {
+          await sendHidReport(REPORT_ID, 0x00, CMD_COMMIT, 0, 0, 0, 0);
+        } catch (commitErr) {
+          console.warn("Soft-reboot USB drop on commit:", commitErr);
+        }
+        showToast(`PEQ saved to Slot ${slotId} persistent NVRAM (Commit #${stats.total})! Awaiting USB re-enumeration...`);
+
+        const reenumerated = await waitForUsbReenumeration(navigator.hid, KTMICRO_FILTERS, 4000, 200);
+        isRebootingPostCommit = false;
+        if (reenumerated) {
+          await initializeDevice(reenumerated, true);
+          showToast(`USB Re-enumeration Verified (Settings Committed to NVRAM). Full register verification is performed via "Read from DAC".`);
+        }
+        triggerDelightPrompt();
       } else {
-        showToast("9-Band PEQ written to Moondrop FreeDSP live RAM!");
+        showToast(`PEQ written to Slot ${slotId} live DSP RAM (Instant Audition)!`);
       }
-      return;
-    }
-
-    // Branch 2: KTMicro KT02H20 5-Band Protocol
-    const REPORT_ID = 0x4b;
-    const CMD_WRITE = 0x57;
-    const CMD_COMMIT = 0x53;
-
-    // 1. Enable selected EQ slot (Register 0x24: Slot 0x01-0x04, default 0x03)
-    await sendHidReport(REPORT_ID, 0x24, CMD_WRITE, slotId & 0xff, 0, 0, 0);
-
-    // 2. Write 5 bands
-    for (let i = 0; i < 5; i++) {
-      const b = currentPreset.bands[i] || { type: "PK", freq: 1000, gain: 0, q: 1.0 };
-      const effGain = b.enabled === false ? 0.0 : b.gain;
-      const { regGf, regQ, gfData, qData } = encodeKtMicroBandPackets(i, { ...b, gain: effGain }, compensate2X);
-      await sendHidReport(REPORT_ID, regGf, CMD_WRITE, ...gfData);
-      await sendHidReport(REPORT_ID, regQ, CMD_WRITE, ...qData);
-    }
-
-    // 3. Preamp (Register 0x66 in 0.5 dB steps)
-    // Only write 0x66 when the table says preamp is supported. The table records the noPregain
-    // quirk for devices where writing 0x66 locks out volume control (e.g. Kiwi Ears Allegro Mini).
-    // Note: Always write 0x66 even when preamp is 0.0 dB (preampByte = 0x00) to clear prior digital
-    // attenuation from previous profiles (audit credit: Captain Ødegard, Head-Fi).
-    // Preamp is clamped to [-24.0, +12.0] dB to prevent signed int8 sign inversion/acoustic clipping hazard.
-    const entry = entryFor(connectedHidDevice);
-    if (!(entry && (entry.quirks || []).includes("noPregain"))) {
-      const rawVal = Number(currentPreset.preamp ?? 0.0);
-      const safeVal = Number.isFinite(rawVal) ? rawVal : 0.0;
-      const clampedPreamp = Math.max(-24.0, Math.min(12.0, safeVal));
-      const preampByte = Math.round(clampedPreamp * 2.0) & 0xff;
-      await sendHidReport(REPORT_ID, 0x66, CMD_WRITE, preampByte, 0, 0, 0);
-    }
-
-    // 3b. Hardware DAC reconstruction filter (Register 0x11)
-    // Register 0x11 is a FiiO hardware-DSP feature; writing it on other hardware corrupts volume registers.
-    const isFiio = Boolean(entry) && entry.architecture === "fiio_dsp";
-    const selDac = document.getElementById("selDacFilter");
-    if (selDac && isFiio) {
-      const parsedFilter = parseInt(selDac.value, 10);
-      const filterVal = Number.isNaN(parsedFilter) ? 1 : parsedFilter;
-      await sendKtMicroFilter(connectedHidDevice, filterVal);
-    }
-
-    // 4. NVRAM Flash Commit & Event-Driven Re-Enumeration Watcher
-    if (commitFlash) {
-      if (isFiio && slotId !== 3) {
-        showToast("Note: JA11 slots 1, 2, and 4 are read-only factory presets in firmware. Changes will only persist permanently in Slot 3 (USER1).", "warning");
-      }
-      const stats = recordFlashCommit(connectedHidDevice);
-      updateFlashCounterBadge(connectedHidDevice);
-      isRebootingPostCommit = true;
-      try {
-        await sendHidReport(REPORT_ID, 0x00, CMD_COMMIT, 0, 0, 0, 0);
-      } catch (commitErr) {
-        console.warn("Soft-reboot USB drop on commit:", commitErr);
-      }
-      showToast(`PEQ saved to Slot ${slotId} persistent NVRAM (Commit #${stats.total})! Awaiting USB re-enumeration...`);
-
-      const reenumerated = await waitForUsbReenumeration(navigator.hid, KTMICRO_FILTERS, 4000, 200);
-      isRebootingPostCommit = false;
-      if (reenumerated) {
-        await initializeDevice(reenumerated, true);
-        showToast(`USB Re-enumeration Verified (Settings Committed to NVRAM). Full register verification is performed via "Read from DAC".`);
-      }
-    } else {
-      showToast(`PEQ written to Slot ${slotId} live DSP RAM (Instant Audition)!`);
-    }
     } catch (err) {
       isRebootingPostCommit = false;
       console.error("Apply error:", err);
@@ -1533,24 +1662,75 @@ export async function clearDeviceFlash() {
 function triggerAutoApply() {
   const autoApply = document.getElementById("chkAutoApply")?.checked;
   if (!autoApply) return;
+  clearTimeout(autoApplyTimer);
   const isWalkplay = activeHardwareBands === 8 || activeHardwareBands === 10 || (connectedHidDevice && isWalkplayDsp(connectedHidDevice));
   const debounceMs = isWalkplay ? 120 : 75;
-  clearTimeout(autoApplyTimer);
   autoApplyTimer = setTimeout(() => {
     applyToDevice(false);
   }, debounceMs);
 }
 
 // ── UI Controls & Sync ────────────────────────────────────────────────────────
+function setActiveMobileBand(index) {
+  const bandsLen = currentPreset?.bands?.length || 0;
+  if (bandsLen === 0) return;
+  activeMobileBandIndex = Math.max(0, Math.min(bandsLen - 1, Number(index) || 0));
+
+  const pillsContainer = document.getElementById("mobileBandPills");
+  if (pillsContainer && typeof pillsContainer.querySelectorAll === "function") {
+    pillsContainer.querySelectorAll(".mobile-band-pill").forEach((pill, idx) => {
+      const isActive = idx === activeMobileBandIndex;
+      pill.classList.toggle("active", isActive);
+      pill.setAttribute("aria-selected", isActive ? "true" : "false");
+    });
+  }
+
+  const container = document.getElementById("controlsContainer");
+  if (container && typeof container.querySelectorAll === "function") {
+    container.querySelectorAll(".band-control").forEach((card, idx) => {
+      card.classList.toggle("mobile-band-active", idx === activeMobileBandIndex);
+    });
+  }
+}
+
+function renderMobileBandPills() {
+  const pillsContainer = document.getElementById("mobileBandPills");
+  if (!pillsContainer) return;
+  pillsContainer.textContent = "";
+
+  const bands = currentPreset?.bands || [];
+  if (activeMobileBandIndex >= bands.length) {
+    activeMobileBandIndex = Math.max(0, bands.length - 1);
+  }
+
+  bands.forEach((_, i) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "mobile-band-pill" + (i === activeMobileBandIndex ? " active" : "");
+    btn.setAttribute("role", "tab");
+    btn.setAttribute("aria-selected", i === activeMobileBandIndex ? "true" : "false");
+    btn.setAttribute("aria-label", `Band ${i + 1}`);
+    btn.textContent = String(i + 1);
+    btn.addEventListener("click", () => setActiveMobileBand(i));
+    pillsContainer.appendChild(btn);
+  });
+}
+
 function buildControlsUI() {
   const container = document.getElementById("controlsContainer");
   if (!container) return;
   container.innerHTML = "";
-  const noHighShelf = isNoHighShelfDevice();
 
+  if (activeMobileBandIndex >= currentPreset.bands.length) {
+    activeMobileBandIndex = Math.max(0, currentPreset.bands.length - 1);
+  }
+  renderMobileBandPills();
+
+  const noHighShelf = isNoHighShelfDevice();
   currentPreset.bands.forEach((b, i) => {
     const card = document.createElement("div");
-    card.className = "band-control";
+    card.className = "band-control" + (i === activeMobileBandIndex ? " mobile-band-active" : "");
+    card.setAttribute("data-band-index", String(i));
     card.innerHTML = `
       <div class="band-header">
         <div class="band-num">
@@ -1785,112 +1965,22 @@ function exportQudelixProfile() {
   showToast(`Downloaded Qudelix-5K profile (${bands.length} bands)!`);
 }
 
-// ── Web Audio Test Tone Generator & Real-Time DSP Chain ──────────────────────
-let audioCtx = null;
-let toneOsc = null;
-let noiseNode = null;
-let masterVolGainNode = null;
-let preampGainNode = null;
-let webAudioFiltNodes = [];
-let isToneActive = false;
-let isPlayingNoise = false;
+// ── Web Audio Test Tone Generator & Real-Time DSP Chain (Delegated to audio_audition.js) ──
 let sweepInterval = null;
 
 function initSharedAudioContext() {
-  if (!audioCtx) {
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    audioCtx = new AudioCtx();
-  }
-  if (audioCtx.state === "suspended") {
-    audioCtx.resume();
-  }
-  return audioCtx;
-}
-
-function getWebAudioFilterType(ftype) {
-  const t = String(ftype || "PK").toUpperCase();
-  if (t === "LSQ" || t === "LOW_SHELF" || t === "LOWSHELF") return "lowshelf";
-  if (t === "HSQ" || t === "HIGH_SHELF" || t === "HIGHSHELF") return "highshelf";
-  return "peaking";
-}
-
-function connectSourceThroughDspChain(sourceNode, baseVolumeMultiplier = 1.0) {
-  const ctx = initSharedAudioContext();
-  masterVolGainNode = ctx.createGain();
-  const sliderVol = document.getElementById("sliderToneVol");
-  const vol = sliderVol ? parseFloat(sliderVol.value) || 0.03 : 0.03;
-  masterVolGainNode.gain.setValueAtTime(0.0001, ctx.currentTime);
-  masterVolGainNode.gain.exponentialRampToValueAtTime(vol * baseVolumeMultiplier, ctx.currentTime + 0.04);
-
-  sourceNode.connect(masterVolGainNode);
-
-  // Double-EQ Guard:
-  // When a physical hardware DSP DAC is actively connected (and not in demo mode),
-  // output flat signal directly so the hardware DSP performs the filtering.
-  // In Demo Mode or Host-DSP mode, build the Web Audio BiquadFilterNode chain.
-  if (connectedHidDevice && !isDemoMode) {
-    masterVolGainNode.connect(ctx.destination);
-    return false;
-  }
-
-  preampGainNode = ctx.createGain();
-  const linearGain = Math.pow(10, (Number(currentPreset.preamp) || 0.0) / 20);
-  preampGainNode.gain.setValueAtTime(linearGain, ctx.currentTime);
-
-  masterVolGainNode.connect(preampGainNode);
-  let lastNode = preampGainNode;
-
-  webAudioFiltNodes = [];
-  const bands = currentPreset.bands || [];
-  for (let i = 0; i < bands.length; i++) {
-    const b = bands[i];
-    const filt = ctx.createBiquadFilter();
-    filt.type = getWebAudioFilterType(b.type);
-    filt.frequency.setValueAtTime(Math.max(20, Math.min(20000, Number(b.freq) || 1000)), ctx.currentTime);
-    const effGain = b.enabled === false ? 0.0 : (Number(b.gain) || 0.0);
-    filt.gain.setValueAtTime(effGain, ctx.currentTime);
-    filt.Q.setValueAtTime(Math.max(0.1, Math.min(20, Number(b.q) || 1.0)), ctx.currentTime);
-    lastNode.connect(filt);
-    lastNode = filt;
-    webAudioFiltNodes.push(filt);
-  }
-
-  lastNode.connect(ctx.destination);
-  return true;
+  return audioAudition.initSharedAudioContext();
 }
 
 function updateWebAudioFilters() {
-  if ((!isPlayingNoise && !isToneActive) || !audioCtx) return;
-  if (connectedHidDevice && !isDemoMode) return;
-
-  const now = audioCtx.currentTime;
-  if (preampGainNode) {
-    const linearGain = Math.pow(10, (Number(currentPreset.preamp) || 0.0) / 20);
-    preampGainNode.gain.setValueAtTime(linearGain, now);
-  }
-
-  const bands = currentPreset.bands || [];
-  for (let i = 0; i < webAudioFiltNodes.length; i++) {
-    const filt = webAudioFiltNodes[i];
-    const b = bands[i];
-    if (!b) {
-      filt.gain.setValueAtTime(0.0, now);
-      continue;
-    }
-    const typeStr = getWebAudioFilterType(b.type);
-    if (filt.type !== typeStr) filt.type = typeStr;
-    filt.frequency.setValueAtTime(Math.max(20, Math.min(20000, Number(b.freq) || 1000)), now);
-    const effGain = b.enabled === false ? 0.0 : (Number(b.gain) || 0.0);
-    filt.gain.setValueAtTime(effGain, now);
-    filt.Q.setValueAtTime(Math.max(0.1, Math.min(20, Number(b.q) || 1.0)), now);
-  }
+  audioAudition.updateFilters();
 }
 
 function updateTonePlayhead(freq = null) {
   const playhead = document.getElementById("svgTonePlayhead");
   const svg = document.getElementById("eqSvg");
   if (!playhead || !svg) return;
-  if (!isToneActive) {
+  if (!audioAudition.getState().isToneActive) {
     playhead.style.display = "none";
     return;
   }
@@ -1913,45 +2003,9 @@ function stopAudioGenerators() {
     }
   }
 
-  if (masterVolGainNode && audioCtx) {
-    try {
-      masterVolGainNode.gain.linearRampToValueAtTime(0.0001, audioCtx.currentTime + 0.025);
-    } catch (_) {}
-  }
-
-  if (toneOsc) {
-    const oscToStop = toneOsc;
-    toneOsc = null;
-    try {
-      oscToStop.stop();
-      oscToStop.disconnect();
-    } catch (_) {}
-  }
-
-  if (noiseNode) {
-    const nodeToStop = noiseNode;
-    noiseNode = null;
-    try {
-      nodeToStop.stop();
-      nodeToStop.disconnect();
-    } catch (_) {}
-  }
-
-  if (masterVolGainNode) {
-    try { masterVolGainNode.disconnect(); } catch (_) {}
-    masterVolGainNode = null;
-  }
-  if (preampGainNode) {
-    try { preampGainNode.disconnect(); } catch (_) {}
-    preampGainNode = null;
-  }
-  for (const f of webAudioFiltNodes) {
-    try { f.disconnect(); } catch (_) {}
-  }
-  webAudioFiltNodes = [];
-
-  isToneActive = false;
-  isPlayingNoise = false;
+  audioAudition.stopTone();
+  audioAudition.stopNoise();
+  audioAudition.stopAxisPreview();
   updateTonePlayhead();
 
   const btnPlay = document.getElementById("btnTonePlay");
@@ -1974,16 +2028,8 @@ function stopAudioGenerators() {
 }
 
 function startTone(freq = 7000, isSweep = false) {
-  const ctx = initSharedAudioContext();
   stopAudioGenerators();
-
-  toneOsc = ctx.createOscillator();
-  toneOsc.type = "sine";
-  toneOsc.frequency.setValueAtTime(freq, ctx.currentTime);
-
-  connectSourceThroughDspChain(toneOsc, 1.0);
-  toneOsc.start();
-  isToneActive = true;
+  audioAudition.startTone(freq);
   updateTonePlayhead(freq);
 
   if (!isSweep) {
@@ -1996,40 +2042,14 @@ function startTone(freq = 7000, isSweep = false) {
 }
 
 async function toggleTestNoise() {
-  if (!isPlayingNoise) {
-    const ctx = initSharedAudioContext();
+  if (!audioAudition.getState().isNoiseActive) {
     stopAudioGenerators();
-
-    const bufferSize = ctx.sampleRate * 4;
-    const noiseBuffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
-    const output = noiseBuffer.getChannelData(0);
-
-    let b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0;
-    for (let i = 0; i < bufferSize; i++) {
-      const white = Math.random() * 2 - 1;
-      b0 = 0.99886 * b0 + white * 0.0555179;
-      b1 = 0.99332 * b1 + white * 0.0750759;
-      b2 = 0.96900 * b2 + white * 0.1538520;
-      b3 = 0.86650 * b3 + white * 0.3104856;
-      b4 = 0.55000 * b4 + white * 0.5329522;
-      b5 = -0.7616 * b5 - white * 0.0168980;
-      output[i] = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + white * 0.5362) * 0.08;
-      b6 = white * 0.115926;
-    }
-
-    noiseNode = ctx.createBufferSource();
-    noiseNode.buffer = noiseBuffer;
-    noiseNode.loop = true;
-
-    const usingSoftwareChain = connectSourceThroughDspChain(noiseNode, 1.2);
+    const { usingSoftwareChain } = audioAudition.startNoise();
     if (usingSoftwareChain) {
       showToast("Live browser auditioning active via Web Audio PEQ filter chain!");
     } else {
       showToast("Live auditioning via connected hardware DSP DAC (hardware-filtered).");
     }
-
-    noiseNode.start();
-    isPlayingNoise = true;
 
     const btnPink = document.getElementById("btnPinkNoise");
     if (btnPink) {
@@ -2456,6 +2476,43 @@ export function showToast(msg, level = "info") {
   }, duration);
 }
 
+// ── In-Product GitHub Star Conversion Prompt ──────────────────────────────────
+export function triggerDelightPrompt() {
+  try {
+    if (typeof localStorage !== "undefined" && localStorage.getItem("openpeq_star_prompt_dismissed") === "true") {
+      return;
+    }
+  } catch (_) {}
+
+  const prompt = document.getElementById("starPrompt");
+  if (!prompt) return;
+
+  setTimeout(() => {
+    prompt.style.display = "block";
+    void prompt.offsetWidth;
+    prompt.classList.add("show");
+    prompt.setAttribute("aria-hidden", "false");
+  }, 1200);
+}
+
+export function dismissDelightPrompt(permanently = true) {
+  const prompt = document.getElementById("starPrompt");
+  if (!prompt) return;
+  prompt.classList.remove("show");
+  prompt.setAttribute("aria-hidden", "true");
+  setTimeout(() => {
+    prompt.style.display = "none";
+  }, 300);
+
+  if (permanently) {
+    try {
+      if (typeof localStorage !== "undefined") {
+        localStorage.setItem("openpeq_star_prompt_dismissed", "true");
+      }
+    } catch (_) {}
+  }
+}
+
 // ── Preset Object Loader ──────────────────────────────────────────────────────
 export function loadPresetObject(parsed, defaultName = "custom_preset") {
   if (!parsed || !Array.isArray(parsed.bands)) {
@@ -2700,6 +2757,93 @@ window.addEventListener("DOMContentLoaded", () => {
   document.getElementById("btnClearFlash")?.addEventListener("click", clearDeviceFlash);
   document.getElementById("btnFlash")?.addEventListener("click", () => applyToDevice(true));
 
+  // Star Prompt Listeners
+  document.getElementById("btnStarGithub")?.addEventListener("click", () => {
+    dismissDelightPrompt(true);
+  });
+  document.getElementById("btnDismissStarPrompt")?.addEventListener("click", () => {
+    dismissDelightPrompt(true);
+  });
+  document.getElementById("btnCloseStarPrompt")?.addEventListener("click", () => {
+    dismissDelightPrompt(true);
+  });
+
+  // AutoEq Fitter Guardrail Controls
+  function getFitGuardrailOptions() {
+    const targetName = document.getElementById("selFitTarget")?.value || "harman";
+    const upperLimitHz = parseFloat(document.getElementById("sliderFitUpperLimit")?.value || "10000");
+    const maxBoostDb = parseFloat(document.getElementById("sliderFitMaxBoost")?.value || "6");
+    const smoothingOct = parseFloat(document.getElementById("sliderFitSmoothing")?.value || "0.17");
+    const correctionPct = parseFloat(document.getElementById("sliderFitCorrection")?.value || "100");
+    return {
+      targetName,
+      options: {
+        upper_limit_hz: Number.isFinite(upperLimitHz) ? upperLimitHz : 10000.0,
+        max_boost_db: Number.isFinite(maxBoostDb) ? maxBoostDb : 6.0,
+        smoothing_oct: Number.isFinite(smoothingOct) ? smoothingOct : 0.17,
+        correction_amount: Number.isFinite(correctionPct) ? correctionPct / 100.0 : 1.0,
+        anchor_shelves: true,
+        fs: 48000.0,
+      },
+    };
+  }
+
+  function updateFitGuardrailLabels() {
+    const upperEl = document.getElementById("sliderFitUpperLimit");
+    const boostEl = document.getElementById("sliderFitMaxBoost");
+    const smoothEl = document.getElementById("sliderFitSmoothing");
+    const corrEl = document.getElementById("sliderFitCorrection");
+
+    const lblUpper = document.getElementById("lblFitUpperLimit");
+    const lblBoost = document.getElementById("lblFitMaxBoost");
+    const lblSmooth = document.getElementById("lblFitSmoothing");
+    const lblCorr = document.getElementById("lblFitCorrection");
+
+    if (lblUpper && upperEl) lblUpper.textContent = `${Math.round(parseFloat(upperEl.value) || 10000)} Hz`;
+    if (lblBoost && boostEl) lblBoost.textContent = `+${(parseFloat(boostEl.value) || 0).toFixed(1)} dB`;
+    if (lblSmooth && smoothEl) lblSmooth.textContent = `${(parseFloat(smoothEl.value) || 0).toFixed(2)} oct`;
+    if (lblCorr && corrEl) lblCorr.textContent = `${Math.round(parseFloat(corrEl.value) || 0)}%`;
+  }
+
+  function refitLastRawMeasurement(showSuccessToast = false) {
+    if (!lastRawMeasurementText) return false;
+    try {
+      const { targetName, options } = getFitGuardrailOptions();
+      const fitted = fitMeasurementWithOptionsWasm(lastRawMeasurementText, targetName, activeHardwareBands, options);
+      if (fitted && fitted.bands && fitted.bands.length > 0) {
+        const baseName = lastRawMeasurementName || "Measurement";
+        fitted.name = `${baseName} (${targetName.toUpperCase()} Fitted)`;
+        loadPresetObject(fitted, baseName);
+        currentPreset.bands = sanitizeBandsForDevice(currentPreset.bands);
+        referenceTargetCurve = null;
+        resetMacroControls(currentPreset.bands);
+        buildControlsUI();
+        renderCurve();
+        triggerAutoApply();
+        if (showSuccessToast) {
+          showToast(`✨ AutoEQ fitted raw measurement to ${targetName.toUpperCase()} target into ${activeHardwareBands} hardware biquads!`);
+        }
+        return true;
+      }
+    } catch (err) {
+      console.warn("Live AutoEq re-fit error:", err);
+    }
+    return false;
+  }
+
+  updateFitGuardrailLabels();
+  ["selFitTarget", "sliderFitUpperLimit", "sliderFitMaxBoost", "sliderFitSmoothing", "sliderFitCorrection"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    const evt = el.tagName === "SELECT" ? "change" : "input";
+    el.addEventListener(evt, () => {
+      updateFitGuardrailLabels();
+      if (lastRawMeasurementText) {
+        refitLastRawMeasurement(false);
+      }
+    });
+  });
+
   // Load Preset File (.json)
   const fileInput = document.getElementById("fileInputPreset");
   document.getElementById("btnLoadPreset")?.addEventListener("click", () => fileInput?.click());
@@ -2716,6 +2860,7 @@ window.addEventListener("DOMContentLoaded", () => {
     try {
       const text = await file.text();
       let parsed = null;
+      let isRawMeasurement = false;
 
       // 1. Try WASM multi-format preset parser (Poweramp JSON, GraphicEQ, EqualizerAPO, Wavelet)
       try {
@@ -2730,11 +2875,16 @@ window.addEventListener("DOMContentLoaded", () => {
       // 2. If not parsed, check if it is a raw frequency response measurement (Squiglink/REW CSV/TXT)
       if (!parsed) {
         try {
-          const fitted = fitMeasurementToTargetWasm(text, "harman", activeHardwareBands, true);
+          const { targetName, options } = getFitGuardrailOptions();
+          const fitted = fitMeasurementWithOptionsWasm(text, targetName, activeHardwareBands, options);
           if (fitted && fitted.bands && fitted.bands.length > 0) {
-            fitted.name = file.name.replace(/\.[^/.]+$/, "") + " (Harman Fitted)";
+            const baseName = file.name.replace(/\.[^/.]+$/, "");
+            lastRawMeasurementText = text;
+            lastRawMeasurementName = baseName;
+            isRawMeasurement = true;
+            fitted.name = `${baseName} (${targetName.toUpperCase()} Fitted)`;
             parsed = fitted;
-            showToast(`✨ AutoEQ fitted raw measurement to Harman target into ${activeHardwareBands} hardware biquads!`);
+            showToast(`✨ AutoEQ fitted raw measurement to ${targetName.toUpperCase()} target into ${activeHardwareBands} hardware biquads!`);
           }
         } catch (fitErr) {
           // not a raw measurement file
@@ -2749,6 +2899,10 @@ window.addEventListener("DOMContentLoaded", () => {
           // Fall back to GraphWorks / Equalizer APO / Peace / CSV parser
           parsed = parseParametricEq(text, file.name.replace(/\.[^/.]+$/, ""));
         }
+      }
+      if (!isRawMeasurement) {
+        lastRawMeasurementText = null;
+        lastRawMeasurementName = null;
       }
       loadPresetObject(parsed, file.name.replace(/\.[^/.]+$/, ""));
       if (parsed.slot_id) {
@@ -2777,8 +2931,8 @@ window.addEventListener("DOMContentLoaded", () => {
         currentPreset.bands = sanitizeBandsForDevice(decimateBands(currentPreset.bands, activeHardwareBands));
         showToast(`Imported ${currentPreset.fullBands.length}-band curve: optimized into ${activeHardwareBands} hardware biquads.`);
       } else {
-        currentPreset.bands = sanitizeBandsForDevice(currentPreset.bands);
         referenceTargetCurve = null;
+        currentPreset.bands = sanitizeBandsForDevice(currentPreset.bands);
         showToast(`Loaded preset "${currentPreset.name}" (${currentPreset.bands.length} bands)`);
       }
 
@@ -2931,8 +3085,8 @@ window.addEventListener("DOMContentLoaded", () => {
       const rounded = Math.round(currentSweepFreq);
       if (sliderToneFreq) sliderToneFreq.value = rounded;
       if (lblToneFreq) lblToneFreq.textContent = `${rounded} Hz`;
-      if (toneOsc && audioCtx && isToneActive) {
-        toneOsc.frequency.setValueAtTime(currentSweepFreq, audioCtx.currentTime);
+      if (audioAudition.getState().isToneActive) {
+        audioAudition.setToneFrequency(currentSweepFreq);
       }
       updateTonePlayhead(currentSweepFreq);
     }, 50);
@@ -2942,8 +3096,8 @@ window.addEventListener("DOMContentLoaded", () => {
     sliderToneFreq.addEventListener("input", (e) => {
       const f = parseFloat(e.target.value);
       if (lblToneFreq) lblToneFreq.textContent = `${Math.round(f)} Hz`;
-      if (toneOsc && audioCtx && isToneActive) {
-        toneOsc.frequency.setValueAtTime(f, audioCtx.currentTime);
+      if (audioAudition.getState().isToneActive) {
+        audioAudition.setToneFrequency(f);
       }
       updateTonePlayhead(f);
     });
@@ -2960,7 +3114,7 @@ window.addEventListener("DOMContentLoaded", () => {
         }
       } else if (SWEEP_RANGES[mode]) {
         const cfg = SWEEP_RANGES[mode];
-        if (!isToneActive) {
+        if (!audioAudition.getState().isToneActive) {
           if (sliderToneFreq) sliderToneFreq.value = cfg.start;
           if (lblToneFreq) lblToneFreq.textContent = `${cfg.start} Hz`;
         } else if (sweepInterval) {
@@ -2978,14 +3132,15 @@ window.addEventListener("DOMContentLoaded", () => {
       const v = parseFloat(e.target.value);
       const db = 20 * Math.log10(v);
       if (lblToneVol) lblToneVol.textContent = `${db.toFixed(0)} dB`;
-      if (masterVolGainNode && audioCtx && (isToneActive || isPlayingNoise)) {
-        masterVolGainNode.gain.setValueAtTime(isPlayingNoise ? v * 1.2 : v, audioCtx.currentTime);
+      const st = audioAudition.getState();
+      if (st.isToneActive || st.isNoiseActive) {
+        audioAudition.setVolume(v);
       }
     });
   }
 
   document.getElementById("btnTonePlay")?.addEventListener("click", () => {
-    if (isToneActive && !sweepInterval) {
+    if (audioAudition.getState().isToneActive && !sweepInterval) {
       stopAudioGenerators();
     } else {
       const f = sliderToneFreq ? parseFloat(sliderToneFreq.value) || 7000 : 7000;
@@ -3120,7 +3275,48 @@ window.addEventListener("DOMContentLoaded", () => {
     });
   }
 
+  // Output-Impedance Interaction Simulator Controls (Read-Only Simulation Overlay)
+  const selImpedancePreset = document.getElementById("selImpedancePreset");
+  const sliderOutputZ = document.getElementById("sliderOutputZ");
+  const lblOutputZ = document.getElementById("lblOutputZ");
+  const chkOverlayImpedance = document.getElementById("chkOverlayImpedance");
+
+  if (selImpedancePreset) {
+    selImpedancePreset.addEventListener("change", () => renderCurve());
+  }
+  if (sliderOutputZ) {
+    sliderOutputZ.addEventListener("input", (e) => {
+      const zVal = parseFloat(e.target.value) || 0.0;
+      if (lblOutputZ) lblOutputZ.textContent = `${zVal.toFixed(1)} Ω`;
+      renderCurve();
+    });
+  }
+  if (chkOverlayImpedance) {
+    chkOverlayImpedance.addEventListener("change", () => renderCurve());
+  }
+
   const svgEl = document.getElementById("eqSvg");
+  if (svgEl) {
+    attachGraphCursorReadout(svgEl, {
+      xToFreq: freqForX,
+      yToGain: dbForY,
+      getCurveData: () => lastRenderedCurve,
+      readoutEl: document.getElementById("graphCursorReadout"),
+    });
+    attachAxisPreviewInteraction(svgEl, {
+      xToFreq: freqForX,
+      onStart: (freq) => {
+        const mode = document.getElementById("selAxisPreviewMode")?.value || "sine";
+        audioAudition.startAxisPreview(freq, mode);
+      },
+      onMove: (freq) => {
+        audioAudition.updateAxisPreview(freq);
+      },
+      onEnd: () => {
+        audioAudition.stopAxisPreview();
+      },
+    });
+  }
   if (window.ResizeObserver && svgEl) {
     let lastSvgWidth = svgEl.clientWidth;
     const ro = new ResizeObserver((entries) => {

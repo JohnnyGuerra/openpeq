@@ -907,6 +907,129 @@ footer a:hover {
   transform: translateY(0);
 }
 
+/* In-Product GitHub Star Conversion Prompt */
+.star-prompt {
+  position: fixed;
+  bottom: 24px;
+  right: 24px;
+  max-width: 380px;
+  background-color: var(--bg-card);
+  border: 1px solid var(--accent-cyan);
+  border-radius: var(--radius-lg, 12px);
+  padding: 1rem 1.15rem;
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.35), 0 0 0 1px rgba(0, 210, 255, 0.15);
+  z-index: 1000;
+  opacity: 0;
+  transform: translateY(20px) scale(0.97);
+  transition: opacity 0.3s ease, transform 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+  pointer-events: none;
+}
+
+.star-prompt.show {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  pointer-events: auto;
+}
+
+.star-prompt-content {
+  display: flex;
+  gap: 0.85rem;
+  align-items: flex-start;
+  position: relative;
+}
+
+.star-prompt-icon {
+  font-size: 1.5rem;
+  line-height: 1;
+  flex-shrink: 0;
+  filter: drop-shadow(0 2px 6px rgba(245, 158, 11, 0.4));
+}
+
+.star-prompt-body {
+  flex: 1;
+}
+
+.star-prompt-title {
+  font-weight: 700;
+  font-size: 0.95rem;
+  color: var(--text-primary);
+  margin-bottom: 0.25rem;
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.star-prompt-text {
+  font-size: 0.82rem;
+  color: var(--text-secondary);
+  line-height: 1.4;
+  margin: 0 0 0.75rem 0;
+}
+
+.star-prompt-actions {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.star-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.8rem;
+  padding: 0.4rem 0.8rem;
+  background: linear-gradient(135deg, var(--accent-cyan), var(--accent-blue));
+  color: #fff;
+  border-radius: var(--radius-sm);
+  text-decoration: none;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.star-action-btn:hover {
+  filter: brightness(1.1);
+  transform: translateY(-1px);
+}
+
+.star-action-btn svg {
+  width: 14px;
+  height: 14px;
+}
+
+.star-prompt-dismiss-btn {
+  font-size: 0.8rem;
+  padding: 0.4rem 0.75rem;
+  background-color: var(--bg-tertiary);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.star-prompt-dismiss-btn:hover {
+  background-color: var(--border-color);
+  color: var(--text-primary);
+}
+
+.star-prompt-close {
+  background: none;
+  border: none;
+  color: var(--text-secondary);
+  font-size: 1.25rem;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 0 0.25rem 0.25rem;
+  margin-top: -0.25rem;
+  transition: color 0.15s ease;
+}
+
+.star-prompt-close:hover {
+  color: var(--text-primary);
+}
+
 /* Community Database Search */
 .db-section {
   background-color: var(--bg-card);
@@ -1300,11 +1423,169 @@ footer a:hover {
   }
 }
 
+/* ── Wave 2: Graph Readout, Realization Badge, Collapsible Guardrails & Impedance Sim ── */
+.graph-cursor-readout {
+  position: absolute;
+  top: 8px;
+  right: 10px;
+  pointer-events: none;
+  background: var(--bg-card);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  padding: 0.18rem 0.5rem;
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--accent-cyan);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25);
+  z-index: 5;
+}
+
+.realization-warning-badge {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  padding: 0.15rem 0.5rem;
+  border-radius: var(--radius-sm);
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  color: light-dark(#92400e, #fcd34d);
+}
+
+.impedance-sim-path {
+  fill: none;
+  stroke: var(--accent-yellow);
+  stroke-width: 2;
+  stroke-dasharray: 5, 4;
+  opacity: 0.9;
+  pointer-events: none;
+}
+
+.autoeq-guardrails-panel,
+.impedance-sim-panel {
+  background: var(--bg-panel-subtle);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 0.5rem 0.75rem;
+  margin-top: 0.65rem;
+}
+
+.collapsible-summary {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  flex-wrap: wrap;
+  cursor: pointer;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--accent-cyan);
+  list-style: none;
+  user-select: none;
+}
+
+.collapsible-summary::-webkit-details-marker {
+  display: none;
+}
+
+.collapsible-summary::before {
+  content: "▸";
+  display: inline-block;
+  transition: transform 0.15s ease;
+  color: var(--text-muted);
+}
+
+details[open] > .collapsible-summary::before {
+  transform: rotate(90deg);
+}
+
+.summary-hint {
+  font-size: 0.72rem;
+  font-weight: 400;
+  color: var(--text-muted);
+}
+
+.sim-swing-badge {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--accent-yellow);
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  border-radius: 4px;
+  padding: 0.08rem 0.42rem;
+}
+
+.guardrails-grid,
+.impedance-sim-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 0.75rem;
+  margin-top: 0.65rem;
+  padding-top: 0.6rem;
+  border-top: 1px solid var(--border-subtle);
+  align-items: end;
+}
+
+.guardrail-box,
+.sim-control-box {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.sim-toggle-box {
+  justify-content: center;
+}
+
+/* Mobile Single-Band Pill Switcher */
+.mobile-band-pills {
+  display: none;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.65rem;
+}
+
+.mobile-band-pill {
+  flex: 1 1 36px;
+  min-width: 36px;
+  min-height: 36px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-color);
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.mobile-band-pill.active {
+  background: rgba(0, 210, 255, 0.16);
+  border-color: var(--accent-cyan);
+  color: var(--accent-cyan);
+}
+
 @media (max-width: 640px) {
+  .star-prompt {
+    left: 16px;
+    right: 16px;
+    bottom: 16px;
+    max-width: none;
+  }
+
   #toast {
     left: 16px;
     right: 16px;
     bottom: 16px;
     text-align: center;
+  }
+
+  .mobile-band-pills {
+    display: flex;
+  }
+
+  #controlsContainer .band-control:not(.mobile-band-active) {
+    display: none;
   }
 }

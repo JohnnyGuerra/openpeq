@@ -274,6 +274,7 @@
             <span id="lblTargetName" style="color: var(--accent-purple); font-weight: 600;">Target Curve</span>
             <span id="lblTargetRms" style="color: var(--accent-yellow); font-family: var(--font-mono); font-size: 0.72rem;">(RMS: ±0.0 dB)</span>
           </div>
+          <span id="realizationWarningBadge" class="badge realization-warning-badge" style="display: none;" title="Hardware realization headroom &amp; clipping status"></span>
         </div>
         <div class="graph-controls-bar" style="display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap;">
           <!-- Target & Preference Bounds Selector -->
@@ -305,6 +306,7 @@
       </div>
       <div class="svg-wrapper">
         <svg id="eqSvg" preserveAspectRatio="none" role="group" aria-label="Interactive Parametric EQ Frequency Response Graph (Use Tab and Arrow keys on band markers to tune)"></svg>
+        <div id="graphCursorReadout" class="graph-cursor-readout" style="display: none;"></div>
       </div>
 
       <!-- Ear Canal Resonance Finder & Web Audio Tone Generator -->
@@ -323,6 +325,13 @@
                 <option value="full">2. Full Spectrum (20 Hz &ndash; 20 kHz)</option>
                 <option value="canal" selected>3. Canal Peak Finder (4 kHz &ndash; 10 kHz)</option>
                 <option value="bass">4. Sub-Bass &amp; Mid-Bass (20 Hz &ndash; 300 Hz)</option>
+              </select>
+            </div>
+            <div style="display: flex; align-items: center; gap: 0.3rem; font-size: 0.74rem; background: var(--bg-card); padding: 0.15rem 0.45rem; border-radius: 4px; border: 1px solid var(--border-color);">
+              <label for="selAxisPreviewMode" style="color: var(--text-muted);">Axis Scrub:</label>
+              <select id="selAxisPreviewMode" aria-label="X-Axis Frequency Preview Mode" style="width: auto; max-width: 100%; padding: 0.1rem 0.25rem; font-size: 0.74rem; background: transparent; border: none; color: var(--text-primary);" title="Drag along the bottom frequency axis to audition that frequency">
+                <option value="sine" selected>Sine Tone</option>
+                <option value="bandpass">Bandpass Noise</option>
               </select>
             </div>
             <div class="tone-transport-group">
@@ -346,6 +355,40 @@
           </div>
         </div>
       </div>
+
+      <!-- Collapsible Output-Impedance Interaction Preview (Simulation Only) -->
+      <details id="impedanceSimPanel" class="impedance-sim-panel">
+        <summary class="collapsible-summary">
+          <span>⚡ Output-Impedance Interaction Preview</span>
+          <span class="summary-hint">Simulation overlay only &mdash; never flashed to hardware</span>
+          <span id="lblImpedanceSwing" class="sim-swing-badge">Swing: 0.0 dB</span>
+        </summary>
+        <div class="impedance-sim-grid">
+          <div class="sim-control-box">
+            <label for="selImpedancePreset" class="control-label">
+              <span>IEM Load Model</span>
+            </label>
+            <select id="selImpedancePreset" aria-label="IEM Load Impedance Model">
+              <option value="single_dd_flat">Single DD (32 Ω Flat)</option>
+              <option value="dual_ba_crossover">Hybrid / Dual-BA (15 Ω Crossover)</option>
+              <option value="multi_ba_low_z">Sensitive Multi-BA (10 Ω Low-Z)</option>
+            </select>
+          </div>
+          <div class="sim-control-box">
+            <div class="control-label">
+              <label for="sliderOutputZ">Amp Output Impedance (Z<sub>out</sub>)</label>
+              <span id="lblOutputZ" style="font-family: var(--font-mono); color: var(--accent-yellow);">0.5 Ω</span>
+            </div>
+            <input type="range" id="sliderOutputZ" aria-label="Amplifier Output Impedance in Ohms" min="0.0" max="10.0" step="0.2" value="0.5">
+          </div>
+          <div class="sim-control-box sim-toggle-box">
+            <label class="checkbox-label" title="Overlay simulated voltage-divider frequency shift on the graph without modifying PEQ bands">
+              <input type="checkbox" id="chkOverlayImpedance">
+              <span>Overlay Simulated Shift on Graph</span>
+            </label>
+          </div>
+        </div>
+      </details>
     </section>
 
     <!-- Modal Guide for Sine Sweep & Pink Noise -->
@@ -442,6 +485,8 @@
           </div>
         </div>
       </div>
+
+      <div id="mobileBandPills" class="mobile-band-pills" role="tablist" aria-label="Select EQ Band"></div>
 
       <div id="controlsContainer" class="controls-grid">
         <!-- Dynamically populated by app.js -->
@@ -575,6 +620,54 @@
             Share EQ Link
           </button>
         </div>
+
+        <!-- AutoEq Fitter Guardrail Controls (Applied when fitting raw FR measurements) -->
+        <details id="autoeqGuardrailsPanel" class="autoeq-guardrails-panel">
+          <summary class="collapsible-summary">
+            <span>🎯 AutoEq Fitter Guardrails</span>
+            <span class="summary-hint">Controls raw CSV/TXT measurement fitting &amp; re-fits live when adjusted</span>
+          </summary>
+          <div class="guardrails-grid">
+            <div class="guardrail-box">
+              <label for="selFitTarget" class="control-label">
+                <span>Fit Target</span>
+              </label>
+              <select id="selFitTarget" aria-label="AutoEq Fit Target">
+                <option value="harman" selected>Harman In-Ear 2019v2</option>
+                <option value="ief">IEF Neutral (Crinacle)</option>
+                <option value="jm1">JM-1 Modern Target</option>
+              </select>
+            </div>
+            <div class="guardrail-box">
+              <div class="control-label">
+                <label for="sliderFitUpperLimit">Upper Limit</label>
+                <span id="lblFitUpperLimit" style="font-family: var(--font-mono); color: var(--accent-cyan);">10000 Hz</span>
+              </div>
+              <input type="range" id="sliderFitUpperLimit" aria-label="AutoEq Upper Frequency Limit (Hz)" min="1000" max="20000" step="250" value="10000">
+            </div>
+            <div class="guardrail-box">
+              <div class="control-label">
+                <label for="sliderFitMaxBoost">Max Boost</label>
+                <span id="lblFitMaxBoost" style="font-family: var(--font-mono); color: var(--accent-cyan);">+6.0 dB</span>
+              </div>
+              <input type="range" id="sliderFitMaxBoost" aria-label="AutoEq Max Boost (dB)" min="0" max="12" step="0.5" value="6">
+            </div>
+            <div class="guardrail-box">
+              <div class="control-label">
+                <label for="sliderFitSmoothing">Smoothing</label>
+                <span id="lblFitSmoothing" style="font-family: var(--font-mono); color: var(--accent-cyan);">0.17 oct</span>
+              </div>
+              <input type="range" id="sliderFitSmoothing" aria-label="AutoEq Octave Smoothing" min="0" max="1.0" step="0.01" value="0.17">
+            </div>
+            <div class="guardrail-box">
+              <div class="control-label">
+                <label for="sliderFitCorrection">Correction</label>
+                <span id="lblFitCorrection" style="font-family: var(--font-mono); color: var(--accent-cyan);">100%</span>
+              </div>
+              <input type="range" id="sliderFitCorrection" aria-label="AutoEq Correction Amount (%)" min="-100" max="100" step="5" value="100">
+            </div>
+          </div>
+        </details>
       </div>
     </section>
 
@@ -697,6 +790,29 @@
       </p>
     </footer>
   </div>
+
+  <!-- Star Delight Prompt (In-Product GitHub Star Conversion) -->
+  <aside id="starPrompt" class="star-prompt" role="dialog" aria-labelledby="starPromptTitle" aria-hidden="true" style="display: none;">
+    <div class="star-prompt-content">
+      <div class="star-prompt-icon" aria-hidden="true">⭐</div>
+      <div class="star-prompt-body">
+        <div id="starPromptTitle" class="star-prompt-title">Profile saved to DAC! 🎧</div>
+        <p class="star-prompt-text">If OpenPEQ saved your sound (and freed you from buggy vendor apps), consider starring the project on GitHub!</p>
+        <div class="star-prompt-actions">
+          <a href="https://github.com/JohnnyGuerra/openpeq" target="_blank" rel="noopener" id="btnStarGithub" class="star-action-btn">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>
+            </svg>
+            Star on GitHub
+          </a>
+          <button type="button" id="btnDismissStarPrompt" class="star-prompt-dismiss-btn" aria-label="Dismiss prompt">
+            Maybe Later
+          </button>
+        </div>
+      </div>
+      <button type="button" id="btnCloseStarPrompt" class="star-prompt-close" aria-label="Close star prompt">&times;</button>
+    </div>
+  </aside>
 
   <!-- Toast Container -->
   <div id="toast" role="status" aria-live="polite"></div>

@@ -171,6 +171,26 @@ export function fitMeasurementToTargetWasm(measurementText, targetName = "harman
   throw new Error("WASM Engine not ready or fit_measurement_to_target_json unsupported.");
 }
 
+export function fitMeasurementWithOptionsWasm(measurementText, targetName = "harman", targetBands = 5, options = null) {
+  const mod = getWasmEngine();
+  if (mod && typeof mod.fit_measurement_with_options_json === "function") {
+    try {
+      const optionsJson = options ? JSON.stringify(options) : null;
+      const jsonStr = mod.fit_measurement_with_options_json(measurementText, targetName, targetBands, optionsJson);
+      return JSON.parse(jsonStr);
+    } catch (err) {
+      console.warn("[WASM Engine] fit_measurement_with_options_json error:", err);
+      throw err;
+    }
+  }
+  if (mod && typeof mod.fit_measurement_to_target_json === "function") {
+    const anchorShelves = options?.anchor_shelves ?? true;
+    const fs = options?.fs ?? 48000;
+    return fitMeasurementToTargetWasm(measurementText, targetName, targetBands, anchorShelves, fs);
+  }
+  throw new Error("WASM Engine not ready or fit_measurement_with_options_json unsupported.");
+}
+
 export function generateEqualizer314ConfigWasm(preset) {
   const mod = getWasmEngine();
   if (mod && typeof mod.export_equalizer314_txt === "function") {

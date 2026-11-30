@@ -1,5 +1,7 @@
+use dac_peq_core::biquad::compute_composite_response;
 use dac_peq_core::fitter::{
-    fit_measurement_to_target, parse_fr_text, StandardTarget,
+    fit_measurement_to_target, fit_measurement_with_options, generate_autoeq_grid,
+    interpolate_curve, parse_fr_text, FitOptions, StandardTarget,
 };
 use dac_peq_core::models::FilterType;
 
@@ -87,4 +89,255 @@ fn test_fit_measurement_10_bands() {
         assert_eq!(b.index, Some(i + 1));
         assert!(b.freq >= 20.0 && b.freq <= 20000.0);
     }
+}
+
+fn format_curve(points: &[(f64, f64)]) -> String {
+    points
+        .iter()
+        .map(|(f, db)| format!("{f:.1}, {db:.2}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn test_greedy_accumulation_reduces_rms_on_multi_peak_curve() {
+    // Build a synthetic measurement equal to IEF Neutral + 3 distinct peaks at 250 Hz, 1800 Hz, 5500 Hz
+    let grid = generate_autoeq_grid();
+    let target_grid = interpolate_curve(&StandardTarget::IefNeutral.get_curve(), &grid);
+    let mut raw_points = Vec::with_capacity(grid.len());
+    let mut meas_vals = Vec::with_capacity(grid.len());
+
+    for (i, &f) in grid.iter().enumerate() {
+        let p1 = 8.0 * (-((f / 250.0).log2() / 0.25).powi(2)).exp();
+        let p2 = -7.0 * (-((f / 1800.0).log2() / 0.22).powi(2)).exp();
+        let p3 = 9.0 * (-((f / 5500.0).log2() / 0.20).powi(2)).exp();
+        let val = 80.0 + target_grid[i] + p1 + p2 + p3;
+        raw_points.push((f, val));
+        meas_vals.push(target_grid[i] + p1 + p2 + p3);
+    }
+
+    let raw_text = format_curve(&raw_points);
+    let opts = FitOptions {
+        upper_limit_hz: 10_000.0,
+        max_boost_db: 10.0,
+        smoothing_oct: 0.0,
+        correction_amount: 1.0,
+        anchor_shelves: false,
+        fs: 48_000.0,
+    };
+
+    let preset = fit_measurement_with_options(&raw_text, StandardTarget::IefNeutral, 5, &opts)
+        .expect("Multi-peak fit should succeed");
+
+    let eq_resp = compute_composite_response(&preset.bands, 0.0, &grid, 48_000.0);
+    let mut before_sq = 0.0;
+    let mut after_sq = 0.0;
+    let mut count = 0;
+    for (i, &f) in grid.iter().enumerate() {
+        if f <= 10_000.0 {
+            let err_before = target_grid[i] - meas_vals[i];
+            let err_after = target_grid[i] - (meas_vals[i] + eq_resp[i]);
+            before_sq += err_before * err_before;
+            after_sq += err_after * err_after;
+            count += 1;
+        }
+    }
+
+    let rms_before = (before_sq / count as f64).sqrt();
+    let rms_after = (after_sq / count as f64).sqrt();
+
+    assert!(
+        rms_after < rms_before * 0.4,
+        "Expected greedy multi-peak fitting to cut RMS by >60% (before={rms_before:.2} dB, after={rms_after:.2} dB)"
+    );
+}
+
+#[test]
+fn test_upper_limit_hz_prevents_corrections_above_limit() {
+    // Measurement matches IEF Neutral except for a massive +11 dB coupler spike at 8000 Hz
+    let grid = generate_autoeq_grid();
+    let target_grid = interpolate_curve(&StandardTarget::IefNeutral.get_curve(), &grid);
+    let raw_points: Vec<(f64, f64)> = grid
+        .iter()
+        .enumerate()
+        .map(|(i, &f)| {
+            let spike_8k = 11.0 * (-((f / 8000.0).log2() / 0.15).powi(2)).exp();
+            let bump_500 = 5.0 * (-((f / 500.0).log2() / 0.25).powi(2)).exp();
+            (f, 80.0 + target_grid[i] + spike_8k + bump_500)
+        })
+        .collect();
+    let raw_text = format_curve(&raw_points);
+
+    let opts = FitOptions {
+        upper_limit_hz: 4_000.0,
+        max_boost_db: 6.0,
+        smoothing_oct: 0.0,
+        correction_amount: 1.0,
+        anchor_shelves: true,
+        fs: 48_000.0,
+    };
+
+    let preset = fit_measurement_with_options(&raw_text, StandardTarget::IefNeutral, 5, &opts)
+        .expect("Upper-limit fit should succeed");
+
+    for band in &preset.bands {
+        assert!(
+            band.freq <= 4_000.0,
+            "Band {:?} placed above upper_limit_hz (4000 Hz)",
+            band
+        );
+    }
+
+    // Composite response at 8000 Hz should remain near 0 dB (not chasing the 8kHz spike)
+    let resp_8k = compute_composite_response(&preset.bands, 0.0, &[8000.0], 48_000.0)[0];
+    assert!(
+        resp_8k.abs() < 1.5,
+        "Expected near-zero correction at 8 kHz with 4 kHz upper limit, got {resp_8k:.2} dB"
+    );
+}
+
+#[test]
+fn test_max_boost_zero_cuts_only_mode() {
+    // Measurement has both a deep -8 dB dip at 200 Hz and a strong +8 dB peak at 4000 Hz
+    let grid = generate_autoeq_grid();
+    let target_grid = interpolate_curve(&StandardTarget::IefNeutral.get_curve(), &grid);
+    let raw_points: Vec<(f64, f64)> = grid
+        .iter()
+        .enumerate()
+        .map(|(i, &f)| {
+            let dip_200 = -8.0 * (-((f / 200.0).log2() / 0.30).powi(2)).exp();
+            let peak_4k = 8.0 * (-((f / 4000.0).log2() / 0.25).powi(2)).exp();
+            (f, 80.0 + target_grid[i] + dip_200 + peak_4k)
+        })
+        .collect();
+    let raw_text = format_curve(&raw_points);
+
+    let opts = FitOptions {
+        upper_limit_hz: 10_000.0,
+        max_boost_db: 0.0,
+        smoothing_oct: 0.0,
+        correction_amount: 1.0,
+        anchor_shelves: true,
+        fs: 48_000.0,
+    };
+
+    let preset = fit_measurement_with_options(&raw_text, StandardTarget::IefNeutral, 5, &opts)
+        .expect("Cuts-only fit should succeed");
+
+    for band in &preset.bands {
+        assert!(
+            band.gain <= 0.0,
+            "Expected cuts-only mode (gain <= 0.0), got {:?}",
+            band
+        );
+    }
+
+    // Should still actively cut the +8 dB peak at 4 kHz
+    let resp_4k = compute_composite_response(&preset.bands, 0.0, &[4000.0], 48_000.0)[0];
+    assert!(
+        resp_4k < -3.0,
+        "Expected significant cut at 4 kHz in cuts-only mode, got {resp_4k:.2} dB"
+    );
+}
+
+#[test]
+fn test_smoothing_oct_attenuates_narrow_spike() {
+    // Measurement matches IEF Neutral except for a very narrow +12 dB 1-bin spike at 3000 Hz
+    let grid = generate_autoeq_grid();
+    let target_grid = interpolate_curve(&StandardTarget::IefNeutral.get_curve(), &grid);
+    let spike_idx = grid
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| (*a - 3000.0).abs().partial_cmp(&(*b - 3000.0).abs()).unwrap())
+        .unwrap()
+        .0;
+
+    let raw_points: Vec<(f64, f64)> = grid
+        .iter()
+        .enumerate()
+        .map(|(i, &f)| {
+            let spike = if i == spike_idx { 12.0 } else { 0.0 };
+            (f, 80.0 + target_grid[i] + spike)
+        })
+        .collect();
+    let raw_text = format_curve(&raw_points);
+
+    let unsmoothed_opts = FitOptions {
+        upper_limit_hz: 10_000.0,
+        max_boost_db: 6.0,
+        smoothing_oct: 0.0,
+        correction_amount: 1.0,
+        anchor_shelves: false,
+        fs: 48_000.0,
+    };
+    let smoothed_opts = FitOptions {
+        smoothing_oct: 0.5,
+        ..unsmoothed_opts.clone()
+    };
+
+    let unsmoothed =
+        fit_measurement_with_options(&raw_text, StandardTarget::IefNeutral, 3, &unsmoothed_opts)
+            .expect("Unsmoothed fit should succeed");
+    let smoothed =
+        fit_measurement_with_options(&raw_text, StandardTarget::IefNeutral, 3, &smoothed_opts)
+            .expect("Smoothed fit should succeed");
+
+    let spike_freq = grid[spike_idx];
+    let resp_unsmoothed =
+        compute_composite_response(&unsmoothed.bands, 0.0, &[spike_freq], 48_000.0)[0];
+    let resp_smoothed =
+        compute_composite_response(&smoothed.bands, 0.0, &[spike_freq], 48_000.0)[0];
+
+    assert!(
+        resp_smoothed.abs() < resp_unsmoothed.abs() * 0.5,
+        "Expected smoothing to greatly attenuate narrow spike correction (unsmoothed={resp_unsmoothed:.2} dB, smoothed={resp_smoothed:.2} dB)"
+    );
+}
+
+#[test]
+fn test_negative_correction_amount_inverts_direction() {
+    // Measurement has a +6 dB bump at 3000 Hz over IEF Neutral
+    let grid = generate_autoeq_grid();
+    let target_grid = interpolate_curve(&StandardTarget::IefNeutral.get_curve(), &grid);
+    let raw_points: Vec<(f64, f64)> = grid
+        .iter()
+        .enumerate()
+        .map(|(i, &f)| {
+            let bump_3k = 6.0 * (-((f / 3000.0).log2() / 0.30).powi(2)).exp();
+            (f, 80.0 + target_grid[i] + bump_3k)
+        })
+        .collect();
+    let raw_text = format_curve(&raw_points);
+
+    let pos_opts = FitOptions {
+        upper_limit_hz: 10_000.0,
+        max_boost_db: 12.0,
+        smoothing_oct: 0.0,
+        correction_amount: 1.0,
+        anchor_shelves: false,
+        fs: 48_000.0,
+    };
+    let neg_opts = FitOptions {
+        correction_amount: -1.0,
+        ..pos_opts.clone()
+    };
+
+    let pos_preset =
+        fit_measurement_with_options(&raw_text, StandardTarget::IefNeutral, 3, &pos_opts)
+            .expect("Positive correction fit should succeed");
+    let neg_preset =
+        fit_measurement_with_options(&raw_text, StandardTarget::IefNeutral, 3, &neg_opts)
+            .expect("Negative correction fit should succeed");
+
+    let pos_resp_3k = compute_composite_response(&pos_preset.bands, 0.0, &[3000.0], 48_000.0)[0];
+    let neg_resp_3k = compute_composite_response(&neg_preset.bands, 0.0, &[3000.0], 48_000.0)[0];
+
+    assert!(
+        pos_resp_3k < -3.0,
+        "Expected positive correction_amount to cut +6 dB bump at 3 kHz, got {pos_resp_3k:.2} dB"
+    );
+    assert!(
+        neg_resp_3k > 3.0,
+        "Expected negative correction_amount (-1.0) to boost +6 dB bump at 3 kHz, got {neg_resp_3k:.2} dB"
+    );
 }

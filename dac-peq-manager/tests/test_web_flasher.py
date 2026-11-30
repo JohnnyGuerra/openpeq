@@ -1252,6 +1252,357 @@ def test_select_best_hid_device_prefers_dsp_collection():
     assert res["isDspDev"] is True, "Must choose DSP collection over consumer control collection"
 
 
+# ── Wave 2: WASM Export Parity, Fitter Guardrails, Graph, Audio & Impedance Tests ──
+
+
+def test_wasm_engine_export_parity():
+    """Verify every `mod.<fn>` referenced in web/modules/wasm_engine.js is exported by web/wasm/dac_peq_wasm.js."""
+    import re
+
+    engine_src = (WEB_DIR / "modules" / "wasm_engine.js").read_text(encoding="utf-8")
+    wasm_js_src = (WEB_DIR / "wasm" / "dac_peq_wasm.js").read_text(encoding="utf-8")
+
+    referenced_fns = set(re.findall(r"\bmod\.([a-zA-Z0-9_]+)\b", engine_src))
+    exported_fns = set(re.findall(r"^export\s+(?:async\s+)?function\s+([a-zA-Z0-9_]+)\s*\(", wasm_js_src, re.MULTILINE))
+
+    assert len(referenced_fns) > 0, "Expected to find mod.<fn> references in wasm_engine.js"
+    missing = sorted(referenced_fns - exported_fns)
+    assert missing == [], f"wasm_engine.js calls functions not exported by dac_peq_wasm.js: {missing}"
+
+
+def test_fit_measurement_with_options_wasm_real_and_fallback():
+    """Verify fitMeasurementWithOptionsWasm against real compiled Rust WASM (cuts-only & upper limit) and legacy fallback."""
+    js_code = """
+    import { readFileSync } from "node:fs";
+    import * as wasmMod from "./wasm/dac_peq_wasm.js";
+    import { fitMeasurementWithOptionsWasm, setWasmEngine } from "./modules/wasm_engine.js";
+
+    const wasmBytes = readFileSync("./wasm/dac_peq_wasm_bg.wasm");
+    wasmMod.initSync({ module: wasmBytes });
+    setWasmEngine(wasmMod);
+
+    // Synthetic raw measurement with a dip at 200Hz and a peak at 14kHz
+    const rows = [];
+    for (let i = 0; i < 60; i++) {
+      const f = 20 * Math.pow(1000, i / 59);
+      let spl = 85.0;
+      if (f > 100 && f < 400) spl -= 6.0; // dip that would normally trigger a boost
+      if (f > 11000 && f < 16000) spl += 7.0; // high-freq peak above 8kHz
+      rows.push(`${f.toFixed(2)}, ${spl.toFixed(2)}`);
+    }
+    const csv = "frequency,raw\\n" + rows.join("\\n");
+
+    const cutsOnly = fitMeasurementWithOptionsWasm(csv, "harman", 5, {
+      upper_limit_hz: 8000,
+      max_boost_db: 0.0,
+      smoothing_oct: 0.17,
+      correction_amount: 1.0,
+      anchor_shelves: true,
+      fs: 48000
+    });
+
+    const maxGainCutsOnly = Math.max(...cutsOnly.bands.map(b => b.gain));
+    const maxFreqCutsOnly = Math.max(...cutsOnly.bands.map(b => b.freq));
+
+    // Legacy fallback test when fit_measurement_with_options_json is absent
+    let legacyCalled = false;
+    setWasmEngine({
+      fit_measurement_to_target_json: (text, target, bands, anchor, fs) => {
+        legacyCalled = true;
+        return JSON.stringify({ name: "legacy", preamp: 0, bands: [{ type: "PK", freq: 1000, gain: -1, q: 1.0 }] });
+      }
+    });
+    const fallbackRes = fitMeasurementWithOptionsWasm(csv, "ief", 5, { anchor_shelves: false, fs: 48000 });
+
+    console.log(JSON.stringify({
+      bandCount: cutsOnly.bands.length,
+      maxGainCutsOnly,
+      maxFreqCutsOnly,
+      legacyCalled,
+      fallbackName: fallbackRes.name
+    }));
+    """
+    res = run_node_eval(js_code)
+    assert res["bandCount"] == 5
+    assert res["maxGainCutsOnly"] <= 0.05, f"max_boost_db=0 should enforce cuts-only, got max gain {res['maxGainCutsOnly']}"
+    assert res["maxFreqCutsOnly"] <= 10500.0, f"upper_limit_hz=8000 should avoid fitting extreme treble, got {res['maxFreqCutsOnly']}"
+    assert res["legacyCalled"] is True
+    assert res["fallbackName"] == "legacy"
+
+
+def test_graph_controller_pure_helpers():
+    """Verify graph_controller.js axis lock, Q wheel clamping, band mute toggle, curve interpolation, and realization stats."""
+    js_code = """
+    import {
+      resolveAxisLock,
+      adjustBandQ,
+      toggleBandEnabled,
+      interpolateCurveAtFreq,
+      computeHardwareRealizationStats
+    } from "./modules/graph_controller.js";
+
+    const lockNoShift = resolveAxisLock(20, 2, null, false);
+    const lockBelowThreshold = resolveAxisLock(2, 1, null, true);
+    const lockFreq = resolveAxisLock(12, 3, null, true);
+    const lockGain = resolveAxisLock(2, 15, null, true);
+    const lockSticky = resolveAxisLock(1, 50, "freq", true);
+
+    const pkUp = adjustBandQ({ type: "PK", q: 1.0 }, -100);
+    const pkDown = adjustBandQ({ type: "PK", q: 1.0 }, 100);
+    const lsqClamped = adjustBandQ({ type: "LSQ", q: 1.98 }, -100);
+    const pkMinClamped = adjustBandQ({ type: "PK", q: 0.1 }, 100);
+
+    const band = { freq: 1000, gain: 2.0, q: 1.4 };
+    const afterFirstToggle = toggleBandEnabled(band);
+    const afterSecondToggle = toggleBandEnabled(band);
+
+    // Log-frequency midpoint between 100 Hz (0 dB) and 10000 Hz (+4 dB) is 1000 Hz -> +2.0 dB
+    const interpMid = interpolateCurveAtFreq([100, 10000], [0, 4], 1000);
+    const interpLow = interpolateCurveAtFreq([100, 10000], [0, 4], 20);
+    const interpHigh = interpolateCurveAtFreq([100, 10000], [0, 4], 20000);
+
+    const statsWarn = computeHardwareRealizationStats([0, 0, 0], [0.5, 2.0, 0.2], [], true);
+    const statsSafe = computeHardwareRealizationStats([0, 0, 0], [-1.0, 0.2, -0.5], [], true);
+    const statsNoFlag = computeHardwareRealizationStats([0, 0, 0], [0.5, 2.0, 0.2], [], false);
+
+    console.log(JSON.stringify({
+      lockNoShift,
+      lockBelowThreshold,
+      lockFreq,
+      lockGain,
+      lockSticky,
+      pkUp,
+      pkDown,
+      lsqClamped,
+      pkMinClamped,
+      afterFirstToggle,
+      afterSecondToggle,
+      interpMid,
+      interpLow,
+      interpHigh,
+      statsWarn,
+      statsSafe,
+      statsNoFlag
+    }));
+    """
+    res = run_node_eval(js_code)
+    assert res["lockNoShift"] is None
+    assert res["lockBelowThreshold"] is None
+    assert res["lockFreq"] == "freq"
+    assert res["lockGain"] == "gain"
+    assert res["lockSticky"] == "freq"
+    assert res["pkUp"] > 1.0
+    assert res["pkDown"] < 1.0
+    assert res["lsqClamped"] == 2.0
+    assert res["pkMinClamped"] == 0.1
+    assert res["afterFirstToggle"] is False
+    assert res["afterSecondToggle"] is True
+    assert abs(res["interpMid"] - 2.0) < 1e-6
+    assert res["interpLow"] == 0
+    assert res["interpHigh"] == 4
+    assert res["statsWarn"]["headroomWarning"] is True
+    assert res["statsWarn"]["peakGainDb"] == 2.0
+    assert res["statsWarn"]["rmsDb"] > 0
+    assert res["statsSafe"]["headroomWarning"] is False
+    assert res["statsNoFlag"]["headroomWarning"] is False
+
+
+def test_audio_audition_controller_smoothing_double_eq_and_axis_preview():
+    """Verify audio_audition.js uses setTargetAtTime smoothing, enforces Double-EQ Guard, and supports sine & bandpass axis preview."""
+    js_code = """
+    import { createAudioAuditionController, RAMP_TIME_CONSTANT } from "./modules/audio_audition.js";
+
+    const calls = { setTargetAtTime: [], biquadsCreated: 0, oscTypes: [], bpTypes: [] };
+
+    function makeParam() {
+      return {
+        value: 0.03,
+        setValueAtTime: () => {},
+        exponentialRampToValueAtTime: () => {},
+        linearRampToValueAtTime: () => {},
+        cancelScheduledValues: () => {},
+        setTargetAtTime: (val, time, tc) => {
+          calls.setTargetAtTime.push({ val, time, tc });
+        }
+      };
+    }
+
+    globalThis.AudioContext = class MockAudioContext {
+      constructor() {
+        this.currentTime = 1.0;
+        this.sampleRate = 48000;
+        this.state = "running";
+        this.destination = { id: "dest" };
+      }
+      resume() {}
+      createGain() {
+        return { gain: makeParam(), connect: () => {}, disconnect: () => {} };
+      }
+      createBiquadFilter() {
+        calls.biquadsCreated++;
+        const node = {
+          _type: "peaking",
+          get type() { return this._type; },
+          set type(v) { this._type = v; if (v === "bandpass") calls.bpTypes.push(v); },
+          frequency: makeParam(),
+          gain: makeParam(),
+          Q: makeParam(),
+          connect: () => {},
+          disconnect: () => {}
+        };
+        return node;
+      }
+      createOscillator() {
+        return {
+          _type: "sine",
+          get type() { return this._type; },
+          set type(v) { this._type = v; calls.oscTypes.push(v); },
+          frequency: makeParam(),
+          connect: () => {},
+          disconnect: () => {},
+          start: () => {},
+          stop: () => {}
+        };
+      }
+      createBuffer(ch, len, sr) {
+        return { sampleRate: sr, getChannelData: () => new Float32Array(len) };
+      }
+      createBufferSource() {
+        return { buffer: null, loop: false, connect: () => {}, disconnect: () => {}, start: () => {}, stop: () => {} };
+      }
+    };
+
+    let hwConnected = false;
+    let demoMode = false;
+    const preset = {
+      preamp: -2.0,
+      bands: [
+        { type: "LSQ", freq: 80, gain: 2.0, q: 0.71, enabled: true },
+        { type: "PK", freq: 3000, gain: -1.5, q: 2.0, enabled: true }
+      ]
+    };
+
+    const ctrl = createAudioAuditionController({
+      getPreset: () => preset,
+      isHardwareConnected: () => hwConnected,
+      isDemoMode: () => demoMode,
+      getVolume: () => 0.04
+    });
+
+    // 1. Software chain when disconnected -> creates biquads & smooths updates via setTargetAtTime
+    const softRes = ctrl.startTone(1000);
+    const biquadsAfterSoft = calls.biquadsCreated;
+    ctrl.updateFilters();
+    const smoothCallsCount = calls.setTargetAtTime.length;
+    const allMatchTimeConst = calls.setTargetAtTime.every(c => c.tc === RAMP_TIME_CONSTANT);
+    ctrl.stopTone();
+
+    // 2. Double-EQ Guard when hardware connected (non-demo) -> bypasses software biquads
+    hwConnected = true;
+    demoMode = false;
+    const biquadsBeforeHw = calls.biquadsCreated;
+    const hwRes = ctrl.startNoise();
+    const biquadsAddedOnHw = calls.biquadsCreated - biquadsBeforeHw;
+    ctrl.stopNoise();
+
+    // 3. Axis preview in sine & bandpass modes
+    hwConnected = false;
+    const sinePrev = ctrl.startAxisPreview(2500, "sine");
+    ctrl.updateAxisPreview(3200);
+    ctrl.stopAxisPreview();
+
+    const bpPrev = ctrl.startAxisPreview(5000, "bandpass");
+    ctrl.updateAxisPreview(6500);
+    ctrl.stopAxisPreview();
+
+    console.log(JSON.stringify({
+      softUsingChain: softRes.usingSoftwareChain,
+      biquadsAfterSoft,
+      smoothCallsCount,
+      allMatchTimeConst,
+      hwUsingChain: hwRes.usingSoftwareChain,
+      biquadsAddedOnHw,
+      sineMode: sinePrev.mode,
+      bpMode: bpPrev.mode,
+      bpCreatedCount: calls.bpTypes.length
+    }));
+    """
+    res = run_node_eval(js_code)
+    assert res["softUsingChain"] is True
+    assert res["biquadsAfterSoft"] == 2
+    assert res["smoothCallsCount"] >= 7  # preamp + 2 bands * (freq, gain, Q)
+    assert res["allMatchTimeConst"] is True
+    assert res["hwUsingChain"] is False
+    assert res["biquadsAddedOnHw"] == 0
+    assert res["sineMode"] == "sine"
+    assert res["bpMode"] == "bandpass"
+    assert res["bpCreatedCount"] >= 1
+
+
+def test_impedance_sim_physics_invariants():
+    """Verify impedance_sim.js outputZ=0 invariance, 1kHz normalization, and flat DD vs multi-BA low-Z shift."""
+    js_code = """
+    import { IEM_IMPEDANCE_PRESETS, computeImpedanceShiftDb } from "./modules/impedance_sim.js";
+
+    const freqs = [20, 85, 120, 500, 1000, 2400, 8500, 16000];
+    const zeroZ = computeImpedanceShiftDb(freqs, 0.0, "multi_ba_low_z");
+    const ddShift = computeImpedanceShiftDb(freqs, 5.0, "single_dd_flat");
+    const baShift = computeImpedanceShiftDb(freqs, 5.0, "multi_ba_low_z");
+
+    const ddSwing = Math.max(...ddShift) - Math.min(...ddShift);
+    const baSwing = Math.max(...baShift) - Math.min(...baShift);
+    const idx1k = freqs.indexOf(1000);
+
+    console.log(JSON.stringify({
+      presetKeys: Object.keys(IEM_IMPEDANCE_PRESETS),
+      zeroZAllZero: zeroZ.every(v => v === 0.0),
+      ddAt1k: ddShift[idx1k],
+      baAt1k: baShift[idx1k],
+      ddSwing,
+      baSwing
+    }));
+    """
+    res = run_node_eval(js_code)
+    assert set(res["presetKeys"]) >= {"single_dd_flat", "dual_ba_crossover", "multi_ba_low_z"}
+    assert res["zeroZAllZero"] is True
+    assert abs(res["ddAt1k"]) < 1e-9
+    assert abs(res["baAt1k"]) < 1e-9
+    assert res["ddSwing"] < 0.5, f"Flat 32-ohm DD should have minimal swing, got {res['ddSwing']}"
+    assert res["baSwing"] > res["ddSwing"] * 3, f"Multi-BA low-Z should exhibit much larger swing than flat DD ({res['baSwing']} vs {res['ddSwing']})"
+
+
+def test_wave2_html_controls_present_and_unique():
+    """Verify all Wave 2 UI controls exist in web/index.html with unique IDs."""
+    import re
+
+    html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+    required_ids = [
+        "autoeqGuardrailsPanel",
+        "selFitTarget",
+        "sliderFitUpperLimit",
+        "lblFitUpperLimit",
+        "sliderFitMaxBoost",
+        "lblFitMaxBoost",
+        "sliderFitSmoothing",
+        "lblFitSmoothing",
+        "sliderFitCorrection",
+        "lblFitCorrection",
+        "graphCursorReadout",
+        "realizationWarningBadge",
+        "selAxisPreviewMode",
+        "mobileBandPills",
+        "impedanceSimPanel",
+        "selImpedancePreset",
+        "sliderOutputZ",
+        "lblOutputZ",
+        "chkOverlayImpedance",
+        "lblImpedanceSwing",
+    ]
+    for elem_id in required_ids:
+        matches = re.findall(rf'\bid="{re.escape(elem_id)}"', html)
+        assert len(matches) == 1, f"Expected exactly 1 element with id='{elem_id}' in index.html, found {len(matches)}"
+
+
 def test_walkplay_zero_gain_biquad_and_shelf_math():
     """Verify computeWalkplayBiquad emits exact unity biquad at 0 dB, LSQ shelf coeffs, and HSQ capture parity."""
     js_code = """
@@ -1453,4 +1804,86 @@ def test_walkplay_sanitize_readback_and_stock_backup():
     assert micro_bands[2]["type"] == "PK"
     assert max_bands[2]["type"] == "HSQ"
     assert res["guard"]["ok"] is True, f"Expected guardWrite ok, got {res['guard']}"
+
+
+def test_star_delight_prompt_elements_and_lifecycle():
+    """Verify in-product GitHub Star prompt markup and dismissal lifecycle."""
+    import re
+    html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+
+    star_ids = ["starPrompt", "btnStarGithub", "btnDismissStarPrompt", "btnCloseStarPrompt"]
+    for elem_id in star_ids:
+        matches = re.findall(rf'\bid="{re.escape(elem_id)}"', html)
+        assert len(matches) == 1, f"Expected exactly 1 element with id='{elem_id}' in index.html, found {len(matches)}"
+
+    # Verify link target and security attributes
+    assert 'href="https://github.com/JohnnyGuerra/openpeq"' in html
+    assert 'rel="noopener"' in html
+
+    # Test triggerDelightPrompt and dismissDelightPrompt logic in JS environment
+    js_code = """
+    // Minimal DOM, window, and localStorage mock
+    const store = {};
+    globalThis.localStorage = {
+      getItem: (k) => store[k] || null,
+      setItem: (k, v) => { store[k] = String(v); },
+      removeItem: (k) => { delete store[k]; }
+    };
+
+    globalThis.window = {
+      addEventListener: () => {},
+      matchMedia: () => ({ matches: false, addEventListener: () => {} })
+    };
+
+    const mockPrompt = {
+      id: "starPrompt",
+      style: { display: "none" },
+      classList: {
+        classes: new Set(),
+        add(c) { this.classes.add(c); },
+        remove(c) { this.classes.delete(c); },
+        contains(c) { return this.classes.has(c); }
+      },
+      attributes: {},
+      setAttribute(k, v) { this.attributes[k] = v; },
+      getAttribute(k) { return this.attributes[k]; },
+      offsetWidth: 100
+    };
+
+    globalThis.document = {
+      querySelector: () => null,
+      getElementById: (id) => (id === "starPrompt" ? mockPrompt : null)
+    };
+
+    const { triggerDelightPrompt, dismissDelightPrompt } = await import("./app.js");
+
+    // 1. Initial trigger should set timeout or allow prompt
+    const initialDismissed = globalThis.localStorage.getItem("openpeq_star_prompt_dismissed");
+    triggerDelightPrompt();
+
+    // Dismiss permanently
+    dismissDelightPrompt(true);
+    const dismissedAfter = globalThis.localStorage.getItem("openpeq_star_prompt_dismissed");
+    const hasShowClassAfterDismiss = mockPrompt.classList.contains("show");
+
+    // Try triggering again - should immediately return because it's dismissed in localStorage
+    mockPrompt.classList.add("stale");
+    triggerDelightPrompt();
+    const isStaleStillThere = mockPrompt.classList.contains("stale");
+
+    console.log(JSON.stringify({
+      initialDismissed,
+      dismissedAfter,
+      hasShowClassAfterDismiss,
+      isStaleStillThere
+    }));
+    """
+    res = run_node_eval(js_code)
+    assert res["initialDismissed"] is None
+    assert res["dismissedAfter"] == "true"
+    assert res["hasShowClassAfterDismiss"] is False
+    assert res["isStaleStillThere"] is True
+
+
+
 

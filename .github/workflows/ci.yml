@@ -56,10 +56,16 @@ jobs:
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
 
       - name: Run Cargo workspace tests
         working-directory: dac-peq-manager
         run: cargo test --workspace
+
+      - name: Check WASM crate compilation
+        working-directory: dac-peq-manager
+        run: cargo check --target wasm32-unknown-unknown -p dac-peq-wasm
 
       - name: Build CLI release binary
         working-directory: dac-peq-manager

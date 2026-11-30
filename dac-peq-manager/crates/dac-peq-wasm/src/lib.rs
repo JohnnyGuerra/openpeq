@@ -274,6 +274,15 @@ pub fn parse_any_preset_to_json(input_text: &str) -> std::result::Result<String,
         .map_err(|e| JsValue::from_str(&format!("Serialization error: {e}")))
 }
 
+fn parse_standard_target(target_name: &str) -> dac_peq_core::fitter::StandardTarget {
+    match target_name.to_ascii_lowercase().as_str() {
+        "harman" | "harman_ie_2019" | "harman_2019" => dac_peq_core::fitter::StandardTarget::HarmanInEar2019,
+        "ief" | "ief_neutral" => dac_peq_core::fitter::StandardTarget::IefNeutral,
+        "jm1" | "jm_1" | "diffuse" | "diffuse_field_tilted" => dac_peq_core::fitter::StandardTarget::DiffuseFieldTilted,
+        _ => dac_peq_core::fitter::StandardTarget::HarmanInEar2019,
+    }
+}
+
 #[wasm_bindgen]
 pub fn fit_measurement_to_target_json(
     measurement_text: &str,
@@ -282,12 +291,7 @@ pub fn fit_measurement_to_target_json(
     anchor_shelves: Option<bool>,
     fs: Option<f64>,
 ) -> std::result::Result<String, JsValue> {
-    let target = match target_name.to_ascii_lowercase().as_str() {
-        "harman" | "harman_ie_2019" | "harman_2019" => dac_peq_core::fitter::StandardTarget::HarmanInEar2019,
-        "ief" | "ief_neutral" => dac_peq_core::fitter::StandardTarget::IefNeutral,
-        "jm1" | "jm_1" | "diffuse" | "diffuse_field_tilted" => dac_peq_core::fitter::StandardTarget::DiffuseFieldTilted,
-        _ => dac_peq_core::fitter::StandardTarget::HarmanInEar2019,
-    };
+    let target = parse_standard_target(target_name);
 
     let preset = dac_peq_core::fitter::fit_measurement_to_target(
         measurement_text,
@@ -295,6 +299,31 @@ pub fn fit_measurement_to_target_json(
         target_bands,
         anchor_shelves.unwrap_or(true),
         fs.unwrap_or(48000.0),
+    ).map_err(|e| JsValue::from_str(&e.to_string()))?;
+
+    serde_json::to_string(&preset)
+        .map_err(|e| JsValue::from_str(&format!("Serialization error: {e}")))
+}
+
+#[wasm_bindgen]
+pub fn fit_measurement_with_options_json(
+    measurement_text: &str,
+    target_name: &str,
+    target_bands: usize,
+    options_json: Option<String>,
+) -> std::result::Result<String, JsValue> {
+    let target = parse_standard_target(target_name);
+    let options: dac_peq_core::fitter::FitOptions = match options_json {
+        Some(ref raw) if !raw.trim().is_empty() => serde_json::from_str(raw)
+            .map_err(|e| JsValue::from_str(&format!("Invalid FitOptions JSON: {e}")))?,
+        _ => dac_peq_core::fitter::FitOptions::default(),
+    };
+
+    let preset = dac_peq_core::fitter::fit_measurement_with_options(
+        measurement_text,
+        target,
+        target_bands,
+        &options,
     ).map_err(|e| JsValue::from_str(&e.to_string()))?;
 
     serde_json::to_string(&preset)
