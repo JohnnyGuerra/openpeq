@@ -107,6 +107,13 @@ export async function sendSafeHidReport(dev, reportId, data) {
     return await dev.sendReport(reportId, outData);
   } catch (err) {
     // Fallback: If sendReport failed because the descriptor was not inspectable or length mismatched:
+    if (reportId !== 0 && outData.byteLength < 63 && typeof dev.sendReport === "function") {
+      try {
+        const padded63 = new Uint8Array(63);
+        padded63.set(payload);
+        return await dev.sendReport(reportId, padded63);
+      } catch (_) {}
+    }
     if (outData.byteLength < 64 && typeof dev.sendReport === "function") {
       try {
         const padded64 = new Uint8Array(64);
@@ -619,29 +626,62 @@ export function readMoondropReport(dev, timeoutMs = 500) {
 }
 
 // ── WalkPlay Scheme 11 & Scheme 16 Hardware Transport ─────────────────────────
-export function computeWalkplayBiquad(freq, gain, q) {
+export function computeWalkplayBiquad(freq, gain, q, typeStr = "PK") {
   const bArr = new Uint8Array(20);
-  if (Math.abs(gain) < 1e-6) return bArr;
+  const dv = new DataView(bArr.buffer);
+  if (!Number.isFinite(freq) || freq <= 0 || !Number.isFinite(q) || q <= 0) {
+    dv.setInt32(0, 1073741824, true); // 1.0 in Q2.30 (unity pass-through)
+    return bArr;
+  }
 
+  const ftype = String(typeStr || "PK").toUpperCase().replace(/[- ]/g, "_");
   const A = Math.pow(10, gain / 40);
   const w0 = (freq * 2 * Math.PI) / 96000;
   const sinw0 = Math.sin(w0);
   const cosw0 = Math.cos(w0);
   const alpha = sinw0 / (2 * Math.max(q, 0.01));
 
-  const b0 = 1 + alpha * A;
-  const b1 = -2 * cosw0;
-  const b2 = 1 - alpha * A;
-  const a0 = 1 + alpha / A;
-  const a1 = -2 * cosw0;
-  const a2 = 1 - alpha / A;
+  let b0, b1, b2, a0, a1, a2;
+  if (ftype === "LSQ" || ftype === "LOW_SHELF" || ftype === "LOWSHELF") {
+    const twoSqrtAAlpha = 2 * Math.sqrt(A) * alpha;
+    const aPlus1 = A + 1;
+    const aMinus1 = A - 1;
+    b0 = A * (aPlus1 - aMinus1 * cosw0 + twoSqrtAAlpha);
+    b1 = 2 * A * (aMinus1 - aPlus1 * cosw0);
+    b2 = A * (aPlus1 - aMinus1 * cosw0 - twoSqrtAAlpha);
+    a0 = aPlus1 + aMinus1 * cosw0 + twoSqrtAAlpha;
+    a1 = -2 * (aMinus1 + aPlus1 * cosw0);
+    a2 = aPlus1 + aMinus1 * cosw0 - twoSqrtAAlpha;
+  } else if (ftype === "LP" || ftype === "LOW_PASS" || ftype === "LOWPASS") {
+    b0 = (1 - cosw0) / 2;
+    b1 = 1 - cosw0;
+    b2 = (1 - cosw0) / 2;
+    a0 = 1 + alpha;
+    a1 = -2 * cosw0;
+    a2 = 1 - alpha;
+  } else if (ftype === "HP" || ftype === "HIGH_PASS" || ftype === "HIGHPASS") {
+    b0 = (1 + cosw0) / 2;
+    b1 = -(1 + cosw0);
+    b2 = (1 + cosw0) / 2;
+    a0 = 1 + alpha;
+    a1 = -2 * cosw0;
+    a2 = 1 - alpha;
+  } else {
+    // PK and HSQ share the peaking Q2.30 biquad formula for bytes[7..26]; WalkPlay CB1300D computes
+    // high-shelf coefficients on-chip from metadata typeId=3 (verified in protocolmax.log line 173).
+    b0 = 1 + alpha * A;
+    b1 = -2 * cosw0;
+    b2 = 1 - alpha * A;
+    a0 = 1 + alpha / A;
+    a1 = -2 * cosw0;
+    a2 = 1 - alpha / A;
+  }
 
   const scale = 1073741824; // 2^30
   const iArr = [1, a1 / a0, a2 / a0].map((d) => Math.round(d * scale));
   const iArr2 = [b0 / a0, b1 / a0, b2 / a0].map((d) => Math.round(d * scale));
 
   const quant = [iArr2[0], iArr2[1], iArr2[2], -iArr[1], -iArr[2]];
-  const dv = new DataView(bArr.buffer);
   quant.forEach((v, idx) => {
     // No silent wrap: a value that does not fit int32 is refused, not truncated.
     if (v < -2147483648 || v > 2147483647) {
@@ -653,8 +693,15 @@ export function computeWalkplayBiquad(freq, gain, q) {
 }
 
 export function encodeWalkplayFilterPacket(filterIdx, freq, gain, q, typeStr = "PK", slot = 101) {
-  const typeMap = { LSQ: 1, PK: 2, PEAK: 2, PEAKING: 2, HSQ: 3, LP: 4, HP: 5 };
-  const typeId = typeMap[(typeStr || "PK").toUpperCase()] || 2;
+  const typeMap = {
+    LSQ: 1, LOW_SHELF: 1, LOWSHELF: 1,
+    PK: 2, PEAK: 2, PEAKING: 2,
+    HSQ: 3, HIGH_SHELF: 3, HIGHSHELF: 3,
+    LP: 4, LOW_PASS: 4, LOWPASS: 4,
+    HP: 5, HIGH_PASS: 5, HIGHPASS: 5,
+  };
+  const normType = String(typeStr || "PK").toUpperCase().replace(/[- ]/g, "_");
+  const typeId = typeMap[normType] || 2;
 
   const pkt = new Uint8Array(37);
   pkt[0] = 0x01; // WRITE
@@ -665,11 +712,8 @@ export function encodeWalkplayFilterPacket(filterIdx, freq, gain, q, typeStr = "
   pkt[5] = 0x00;
   pkt[6] = 0x00;
 
-  const biquad = computeWalkplayBiquad(freq, gain, q);
-  pkt.set(biquad, 7);
-
   // Refuse, never clamp: the guard has already checked the accepted ranges, this
-  // is the backstop that stops a value that cannot be packed.
+  // is the backstop that stops a value that cannot be packed before biquad quantization.
   if (!Number.isFinite(freq) || freq <= 0 || freq > 65535) {
     throw new Error(`SAFETY GUARD: write rejected - band ${filterIdx}: freq ${freq} Hz cannot be packed (uint16).`);
   }
@@ -679,6 +723,9 @@ export function encodeWalkplayFilterPacket(filterIdx, freq, gain, q, typeStr = "
   if (!Number.isFinite(gain) || gain * 256 < -32768 || gain * 256 > 32767) {
     throw new Error(`SAFETY GUARD: write rejected - band ${filterIdx}: gain ${gain} dB cannot be packed (int16 x256).`);
   }
+
+  const biquad = computeWalkplayBiquad(freq, gain, q, normType);
+  pkt.set(biquad, 7);
   const freqU16 = Math.round(freq);
   const qU16 = Math.round(q * 256);
   const gainI16 = Math.round(gain * 256);
@@ -712,18 +759,21 @@ export function decodeWalkplayFilterPacket(bytes) {
       gain: 0,
       q: 0,
       type: "PK",
+      enabled: false,
       disabled: true,
     };
   }
 
   const typeRevMap = { 1: "LSQ", 2: "PK", 3: "HSQ", 4: "LP", 5: "HP" };
+  const isDisabled = freqRaw === 0 || qRaw === 0;
   return {
     index: filterIdx + 1,
     freq: freqRaw,
     gain: Math.round((gainRaw / 256) * 100) / 100,
     q: Math.round((qRaw / 256) * 100) / 100,
     type: typeRevMap[typeId] || "PK",
-    disabled: freqRaw === 0 || qRaw === 0,
+    enabled: !isDisabled,
+    disabled: isDisabled,
   };
 }
 
@@ -732,11 +782,13 @@ export function encodeWalkplayGlobalGain(gainDb) {
   return new Uint8Array([0x01, 0x03, 0x02, 0x00, int8 & 0xff]);
 }
 
+export function getWalkplayTempWritePacket() {
+  return new Uint8Array([0x01, 0x0a, 0x04, 0x00, 0x00, 0xff, 0xff, 0x00]);
+}
+
 export function getWalkplayCommitSequence() {
   return [
-    new Uint8Array([0x01, 0x05, 0x00]),
-    new Uint8Array([0x01, 0x17, 0x00]),
-    new Uint8Array([0x01, 0x0a, 0x04, 0x00, 0x00, 0xff, 0xff, 0x00]),
+    getWalkplayTempWritePacket(),
     new Uint8Array([0x01, 0x01, 0x01, 0x00]),
   ];
 }
@@ -748,8 +800,8 @@ export async function readWalkplayPeq(dev, maxFilters = 8, timeoutMs = 2000) {
   const onReport = (event) => {
     const dv = event.data;
     if (!dv || dv.byteLength < 34) return;
-    const bytes = new Uint8Array(dv.buffer);
-    if (bytes[1] !== 0x09) return; // PEQ_VALUES
+    const bytes = new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength);
+    if (bytes[0] !== 0x80 || bytes[1] !== 0x09) return; // PEQ_VALUES
     const filter = decodeWalkplayFilterPacket(bytes);
     if (filter) {
       filters[filter.index - 1] = filter;
@@ -790,7 +842,7 @@ export function readWalkplayGlobalGain(dev, timeoutMs = 500) {
     const onReport = (event) => {
       const dv = event.data;
       if (!dv || dv.byteLength < 5) return;
-      const bytes = new Uint8Array(dv.buffer);
+      const bytes = new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength);
       if (bytes[0] === 0x80 && bytes[1] === 0x03) {
         cleanup();
         const int8 = new Int8Array([bytes[4]])[0];

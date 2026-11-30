@@ -239,6 +239,29 @@ fn write_walkplay_report(dev: &hidapi::HidDevice, pkt: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn walkplay_slot_and_shelf_rule(vid: u16, pid: u16, prod: Option<&str>) -> (u8, bool) {
+    if let Ok(table) = safety::table() {
+        if let Some(entry) = safety::match_device(table, vid, pid, prod) {
+            let slot = if entry.quirks.iter().any(|q| q == "walkplay_scheme15") {
+                1
+            } else {
+                101
+            };
+            let no_high_shelf = entry.quirks.iter().any(|q| q == "noHighShelf" || q == "walkplay_scheme11");
+            return (slot, no_high_shelf);
+        }
+    }
+    (101, false)
+}
+
+fn coerce_walkplay_filter_type(ft: models::FilterType, no_high_shelf: bool) -> models::FilterType {
+    if no_high_shelf && ft == models::FilterType::HighShelf {
+        models::FilterType::Peaking
+    } else {
+        ft
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DeviceArch {
     KtMicro { clock_divisor_2x: bool },
@@ -532,21 +555,25 @@ fn main() -> Result<()> {
                         );
                         p.bands = decimate_bands(&p.bands, max_bands, true, 48000.0);
                     }
-                    println!("{}", format!("[APPLY] Loading preset '{}' into WalkPlay DSP RAM (Slot 101)...", p.name).bold().cyan());
+                    let (wp_slot, no_high_shelf) = walkplay_slot_and_shelf_rule(v, p_id, None);
+                    println!("{}", format!("[APPLY] Loading preset '{}' into WalkPlay DSP RAM (Slot {})...", p.name, wp_slot).bold().cyan());
                     for (i, b) in p.bands.iter().enumerate() {
                         let eff_gain = if b.enabled { b.gain } else { 0.0 };
+                        let tx_type = coerce_walkplay_filter_type(b.filter_type, no_high_shelf);
                         let pkt = dac_peq_core::codec::walkplay::encode_walkplay_filter_packet(
                             i as u8,
                             b.freq,
                             eff_gain,
                             b.q,
-                            b.filter_type,
-                            101,
+                            tx_type,
+                            wp_slot,
                         )?;
                         println!("    Band #{}: {:02X?}", i + 1, pkt);
                     }
                     let gain_pkt = encode_walkplay_global_gain(p.preamp);
                     println!("    Global Gain: {:02X?}", gain_pkt);
+                    let temp_pkt = get_walkplay_temp_write_packet();
+                    println!("    Temp Write: {:02X?}", temp_pkt);
                     println!("{} Simulated live DSP write (Dry-run mode active).", "[DRY-RUN OK]".bold().green());
                     return Ok(());
                 } else {
@@ -616,7 +643,8 @@ fn main() -> Result<()> {
                         );
                         p.bands = decimate_bands(&p.bands, max_bands, true, 48000.0);
                     }
-                    println!("{}", format!("[APPLY] Loading preset '{}' into WalkPlay DSP RAM (Slot 101)...", p.name).bold().cyan());
+                    let (wp_slot, no_high_shelf) = walkplay_slot_and_shelf_rule(dev_info.vid, dev_info.pid, Some(&dev_info.prod));
+                    println!("{}", format!("[APPLY] Loading preset '{}' into WalkPlay DSP RAM (Slot {})...", p.name, wp_slot).bold().cyan());
                     println!(
                         "  Connecting to [{:04X}:{:04X}] {} (WalkPlay {}-Band DSP)...",
                         dev_info.vid, dev_info.pid, dev_info.prod.bold(), max_bands
@@ -628,18 +656,22 @@ fn main() -> Result<()> {
 
                     for (i, b) in p.bands.iter().enumerate() {
                         let eff_gain = if b.enabled { b.gain } else { 0.0 };
+                        let tx_type = coerce_walkplay_filter_type(b.filter_type, no_high_shelf);
                         let pkt = dac_peq_core::codec::walkplay::encode_walkplay_filter_packet(
                             i as u8,
                             b.freq,
                             eff_gain,
                             b.q,
-                            b.filter_type,
-                            101,
+                            tx_type,
+                            wp_slot,
                         )?;
                         write_walkplay_report(&device, &pkt)?;
                     }
                     let gain_pkt = encode_walkplay_global_gain(p.preamp);
                     write_walkplay_report(&device, &gain_pkt)?;
+                    thread::sleep(Duration::from_millis(50));
+                    let temp_pkt = get_walkplay_temp_write_packet();
+                    write_walkplay_report(&device, &temp_pkt)?;
 
                     println!("{} WalkPlay PEQ active in live DSP RAM.", "[OK]".bold().green());
                 }
@@ -717,16 +749,18 @@ fn main() -> Result<()> {
                         );
                         p.bands = decimate_bands(&p.bands, max_bands, true, 48000.0);
                     }
-                    println!("{}", format!("[FLASH] Saving preset '{}' to persistent WalkPlay NVRAM...", p.name).bold().cyan());
+                    let (wp_slot, no_high_shelf) = walkplay_slot_and_shelf_rule(v, p_id, None);
+                    println!("{}", format!("[FLASH] Saving preset '{}' to persistent WalkPlay NVRAM (Slot {})...", p.name, wp_slot).bold().cyan());
                     for (i, b) in p.bands.iter().enumerate() {
                         let eff_gain = if b.enabled { b.gain } else { 0.0 };
+                        let tx_type = coerce_walkplay_filter_type(b.filter_type, no_high_shelf);
                         let pkt = dac_peq_core::codec::walkplay::encode_walkplay_filter_packet(
                             i as u8,
                             b.freq,
                             eff_gain,
                             b.q,
-                            b.filter_type,
-                            101,
+                            tx_type,
+                            wp_slot,
                         )?;
                         println!("    Band #{}: {:02X?}", i + 1, pkt);
                     }
@@ -818,7 +852,8 @@ fn main() -> Result<()> {
                         );
                         p.bands = decimate_bands(&p.bands, max_bands, true, 48000.0);
                     }
-                    println!("{}", format!("[FLASH] Saving preset '{}' to persistent WalkPlay NVRAM...", p.name).bold().cyan());
+                    let (wp_slot, no_high_shelf) = walkplay_slot_and_shelf_rule(dev_info.vid, dev_info.pid, Some(&dev_info.prod));
+                    println!("{}", format!("[FLASH] Saving preset '{}' to persistent WalkPlay NVRAM (Slot {})...", p.name, wp_slot).bold().cyan());
                     println!(
                         "  Connecting to [{:04X}:{:04X}] {} (WalkPlay {}-Band DSP)...",
                         dev_info.vid, dev_info.pid, dev_info.prod.bold(), max_bands
@@ -830,20 +865,25 @@ fn main() -> Result<()> {
 
                     for (i, b) in p.bands.iter().enumerate() {
                         let eff_gain = if b.enabled { b.gain } else { 0.0 };
+                        let tx_type = coerce_walkplay_filter_type(b.filter_type, no_high_shelf);
                         let pkt = dac_peq_core::codec::walkplay::encode_walkplay_filter_packet(
                             i as u8,
                             b.freq,
                             eff_gain,
                             b.q,
-                            b.filter_type,
-                            101,
+                            tx_type,
+                            wp_slot,
                         )?;
                         write_walkplay_report(&device, &pkt)?;
                     }
                     let gain_pkt = encode_walkplay_global_gain(p.preamp);
                     write_walkplay_report(&device, &gain_pkt)?;
-                    for c in get_walkplay_commit_sequence() {
-                        write_walkplay_report(&device, &c)?;
+                    thread::sleep(Duration::from_millis(50));
+                    for (i, c) in get_walkplay_commit_sequence().iter().enumerate() {
+                        write_walkplay_report(&device, c)?;
+                        if i == 0 {
+                            thread::sleep(Duration::from_millis(15));
+                        }
                     }
 
                     println!("{} PEQ curve successfully saved to WalkPlay NVRAM!", "[OK]".bold().green());

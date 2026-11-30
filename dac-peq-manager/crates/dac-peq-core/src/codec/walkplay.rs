@@ -23,8 +23,21 @@ pub const END_BYTE: u8 = 0x00;
 /// Compute 20-byte Q2.30 biquad coefficient array for WalkPlay DSP at 96 kHz.
 /// Matches official WalkPlay hardware DSP encoder.
 pub fn compute_walkplay_biquad(freq: f64, gain: f64, q: f64, band: usize) -> Result<[u8; 20]> {
-    if gain.abs() < 1e-6 {
-        return Ok([0u8; 20]);
+    compute_walkplay_biquad_typed(freq, gain, q, FilterType::Peaking, band)
+}
+
+/// Compute 20-byte Q2.30 biquad coefficient array for a specific filter type at 96 kHz.
+pub fn compute_walkplay_biquad_typed(
+    freq: f64,
+    gain: f64,
+    q: f64,
+    filter_type: FilterType,
+    band: usize,
+) -> Result<[u8; 20]> {
+    if filter_type == FilterType::Bypass || !freq.is_finite() || freq <= 0.0 || !q.is_finite() || q <= 0.0 {
+        let mut out = [0u8; 20];
+        out[0..4].copy_from_slice(&1073741824i32.to_le_bytes()); // 1.0 in Q2.30 (unity pass-through)
+        return Ok(out);
     }
 
     let a = 10f64.powf(gain / 40.0);
@@ -33,12 +46,31 @@ pub fn compute_walkplay_biquad(freq: f64, gain: f64, q: f64, band: usize) -> Res
     let cosw0 = w0.cos();
     let alpha = sinw0 / (2.0 * q.max(0.01));
 
-    let b0 = 1.0 + alpha * a;
-    let b1 = -2.0 * cosw0;
-    let b2 = 1.0 - alpha * a;
-    let a0 = 1.0 + alpha / a;
-    let a1 = -2.0 * cosw0;
-    let a2 = 1.0 - alpha / a;
+    let (b0, b1, b2, a0, a1, a2) = match filter_type {
+        FilterType::LowShelf => {
+            let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+            let a_plus_1 = a + 1.0;
+            let a_minus_1 = a - 1.0;
+            (
+                a * (a_plus_1 - a_minus_1 * cosw0 + two_sqrt_a_alpha),
+                2.0 * a * (a_minus_1 - a_plus_1 * cosw0),
+                a * (a_plus_1 - a_minus_1 * cosw0 - two_sqrt_a_alpha),
+                a_plus_1 + a_minus_1 * cosw0 + two_sqrt_a_alpha,
+                -2.0 * (a_minus_1 + a_plus_1 * cosw0),
+                a_plus_1 + a_minus_1 * cosw0 - two_sqrt_a_alpha,
+            )
+        }
+        // WalkPlay CB1300D computes high-shelf coefficients on-chip from metadata typeId=3;
+        // bytes[7..26] use the PK Q2.30 formula (verified in protocolmax.log line 173).
+        FilterType::HighShelf | FilterType::Peaking | FilterType::Bypass => (
+            1.0 + alpha * a,
+            -2.0 * cosw0,
+            1.0 - alpha * a,
+            1.0 + alpha / a,
+            -2.0 * cosw0,
+            1.0 - alpha / a,
+        ),
+    };
 
     let scale = 1073741824.0; // 2^30
     let mut out = [0u8; 20];
@@ -77,7 +109,7 @@ pub fn encode_walkplay_filter_packet(
     pkt[5] = 0x00;
     pkt[6] = 0x00;
 
-    let biquad_bytes = compute_walkplay_biquad(freq, gain, q, filter_idx as usize)?;
+    let biquad_bytes = compute_walkplay_biquad_typed(freq, gain, q, filter_type, filter_idx as usize)?;
     pkt[7..27].copy_from_slice(&biquad_bytes);
 
     // Refuse, never clamp: the guard has already checked the accepted ranges, this is
@@ -157,17 +189,17 @@ pub fn encode_walkplay_global_gain(gain_db: f64) -> [u8; 5] {
     [OP_WRITE, WALKPLAY_CMD_GLOBAL_GAIN, 0x02, 0x00, int8 as u8]
 }
 
+/// Flush written filter registers to active DSP RAM (used for both live apply and flash commit).
+pub fn get_walkplay_temp_write_packet() -> Vec<u8> {
+    vec![OP_WRITE, WALKPLAY_CMD_TEMP_WRITE, 0x04, 0x00, 0x00, 0xFF, 0xFF, END_BYTE]
+}
+
 /// Flash save and commit sequence for WalkPlay Scheme 11 / Scheme 16 devices.
-/// Sequence matches official CrinEar / WalkPlay tool:
-/// 1. [0x01, 0x05, 0x00]
-/// 2. [0x01, 0x17, 0x00]
-/// 3. [0x01, 0x0A, 0x04, 0x00, 0x00, 0xFF, 0xFF, 0x00]
-/// 4. [0x01, 0x01, 0x01, 0x00]
+/// 1. [0x01, 0x0A, 0x04, 0x00, 0x00, 0xFF, 0xFF, 0x00] (TEMP_WRITE)
+/// 2. [0x01, 0x01, 0x01, 0x00] (FLASH_EQ)
 pub fn get_walkplay_commit_sequence() -> Vec<Vec<u8>> {
     vec![
-        vec![OP_WRITE, 0x05, END_BYTE],
-        vec![OP_WRITE, 0x17, END_BYTE],
-        vec![OP_WRITE, WALKPLAY_CMD_TEMP_WRITE, 0x04, 0x00, 0x00, 0xFF, 0xFF, END_BYTE],
+        get_walkplay_temp_write_packet(),
         vec![OP_WRITE, WALKPLAY_CMD_FLASH_EQ, 0x01, END_BYTE],
     ]
 }
@@ -213,5 +245,42 @@ mod tests {
         assert!((decoded.gain - 4.0).abs() < 0.01);
         assert!((decoded.q - 0.20).abs() < 0.01);
         assert_eq!(decoded.filter_type, FilterType::Peaking);
+    }
+
+    #[test]
+    fn test_walkplay_zero_gain_unity_biquad_matches_protocol_micro_capture() {
+        let biquad = compute_walkplay_biquad(50.0, 0.0, 0.7, 0).unwrap();
+        let expected: [u8; 20] = [
+            0, 0, 0, 64, 96, 151, 76, 128, 112, 149, 179, 63, 160, 104, 179, 127, 144, 106, 76, 192,
+        ];
+        assert_eq!(biquad, expected);
+    }
+
+    #[test]
+    fn test_walkplay_commit_sequence_has_no_erase_or_restore() {
+        let seq = get_walkplay_commit_sequence();
+        assert_eq!(seq.len(), 2);
+        assert_eq!(seq[0], get_walkplay_temp_write_packet());
+        assert_eq!(seq[1], vec![0x01, 0x01, 0x01, 0x00]);
+        assert!(seq.iter().all(|c| c[1] != 0x05 && c[1] != 0x17));
+    }
+
+    #[test]
+    fn test_walkplay_shelf_biquads() {
+        let pk = compute_walkplay_biquad_typed(100.0, 2.0, 0.7, FilterType::Peaking, 0).unwrap();
+        let lsq = compute_walkplay_biquad_typed(100.0, 2.0, 0.7, FilterType::LowShelf, 0).unwrap();
+        let hsq = compute_walkplay_biquad_typed(19000.0, 2.0, 1.2, FilterType::HighShelf, 0).unwrap();
+        assert_ne!(lsq, pk);
+        assert_eq!(
+            hsq,
+            [197, 170, 79, 68, 58, 86, 143, 225, 48, 90, 99, 26, 198, 169, 112, 30, 12, 251, 76, 225]
+        );
+        assert!(compute_walkplay_biquad_typed(10000.0, 12.0, 10.0, FilterType::HighShelf, 0).is_ok());
+
+        for ftype in [FilterType::LowShelf, FilterType::HighShelf] {
+            let unity = compute_walkplay_biquad_typed(1000.0, 0.0, 0.71, ftype, 0).unwrap();
+            let b0 = i32::from_le_bytes([unity[0], unity[1], unity[2], unity[3]]);
+            assert_eq!(b0, 1073741824);
+        }
     }
 }

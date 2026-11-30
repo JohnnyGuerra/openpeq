@@ -179,6 +179,9 @@ pub fn encode_walkplay_payload(
         for seq in dac_peq_core::codec::walkplay::get_walkplay_commit_sequence() {
             arr.push(&js_sys::Uint8Array::from(&seq[..]));
         }
+    } else {
+        let temp_write = dac_peq_core::codec::walkplay::get_walkplay_temp_write_packet();
+        arr.push(&js_sys::Uint8Array::from(&temp_write[..]));
     }
 
     Ok(arr)

@@ -43,6 +43,7 @@ import {
   encodeMoondropReport,
   encodeWalkplayFilterPacket,
   encodeWalkplayGlobalGain,
+  getWalkplayTempWritePacket,
   getWalkplayCommitSequence,
   waitForUsbReenumeration,
   readKtMicroPeq,
@@ -229,6 +230,8 @@ let connectedHidDevice = null;
 let connectedDeviceProfile = null;
 let isDemoMode = false;
 let isConexantBlocked = false;
+let isApplyingToDevice = false;
+let pendingAutoApply = false;
 let guardTable = null; // the single source of truth; null until it can be read
 let isRebootingPostCommit = false;
 let autoApplyTimer = null;
@@ -256,6 +259,62 @@ function resetMacroControls(newBaselineBands = null) {
   if (lTreb) lTreb.textContent = "0.0 dB";
 }
 
+export function isNoHighShelfDevice(dev = connectedHidDevice, profile = connectedDeviceProfile) {
+  const profileQuirks = Array.isArray(profile?.quirks) ? profile.quirks : [];
+  const entry = dev ? entryFor(dev) : null;
+  const entryQuirks = Array.isArray(entry?.quirks) ? entry.quirks : [];
+  const allQuirks = [...profileQuirks, ...entryQuirks];
+  return allQuirks.includes("noHighShelf") || allQuirks.includes("walkplay_scheme11");
+}
+
+export function sanitizeBandsForDevice(bands, dev = connectedHidDevice, profile = connectedDeviceProfile) {
+  if (!Array.isArray(bands)) return [];
+  if (!isNoHighShelfDevice(dev, profile)) return bands;
+  return bands.map((b) => {
+    const ftype = String(b?.type || "PK").toUpperCase().replace(/[- ]/g, "_");
+    if (ftype === "HSQ" || ftype === "HIGH_SHELF" || ftype === "HIGHSHELF") {
+      return { ...b, type: "PK" };
+    }
+    return b;
+  });
+}
+
+const WALKPLAY_FALLBACK_FREQS = [50, 200, 500, 1000, 2500, 5000, 10000, 15000, 17000, 19000];
+
+export function sanitizeReadbackBands(bands, dev = connectedHidDevice, profile = connectedDeviceProfile) {
+  if (!Array.isArray(bands)) return [];
+  const normalized = bands.map((b, i) => {
+    const rawFreq = Number(b?.freq);
+    const rawQ = Number(b?.q);
+    const rawGain = Number(b?.gain);
+    const hasInvalidSlot =
+      Boolean(b?.disabled) ||
+      !Number.isFinite(rawFreq) ||
+      rawFreq <= 0 ||
+      !Number.isFinite(rawQ) ||
+      rawQ <= 0;
+    if (hasInvalidSlot) {
+      return {
+        index: i + 1,
+        type: "PK",
+        freq: WALKPLAY_FALLBACK_FREQS[i] || 1000,
+        gain: 0.0,
+        q: 1.0,
+        enabled: false,
+      };
+    }
+    return {
+      index: i + 1,
+      type: b.type || "PK",
+      freq: Math.max(20, Math.min(20000, rawFreq)),
+      gain: Math.max(-12, Math.min(12, Number.isFinite(rawGain) ? rawGain : 0.0)),
+      q: Math.max(0.1, Math.min(10, rawQ)),
+      enabled: b.enabled !== false,
+    };
+  });
+  return sanitizeBandsForDevice(normalized, dev, profile);
+}
+
 function updateEqCapsBadge(dev = null) {
   const badge = document.getElementById("eqCapsBadge");
   const activeDev = dev || connectedHidDevice;
@@ -267,7 +326,9 @@ function updateEqCapsBadge(dev = null) {
 
   if (badge) {
     if (isWalkplay) {
-      badge.textContent = `${activeHardwareBands} Bands (WalkPlay) | Step 0.1 dB | Preamp Supported`;
+      badge.textContent = isNoHighShelfDevice(activeDev, connectedDeviceProfile)
+        ? `${activeHardwareBands} Bands (WalkPlay Scheme 11) | LSQ + PK | Preamp Supported`
+        : `${activeHardwareBands} Bands (WalkPlay) | Step 0.1 dB | Preamp Supported`;
     } else if (isMoondrop) {
       badge.textContent = `9 Bands (Moondrop DSP) | Step 0.1 dB | Preamp Supported`;
     } else if (isJa11) {
@@ -316,7 +377,9 @@ const F_MIN = 20.0, F_MAX = 20000.0;
 const DB_TOP = 8.0, DB_BOTTOM = -14.0;
 
 function xForFreq(f, width) {
-  return ((Math.log10(f) - Math.log10(F_MIN)) / (Math.log10(F_MAX) - Math.log10(F_MIN))) * width;
+  const numF = Number(f);
+  const safeF = Math.max(F_MIN, Math.min(F_MAX, Number.isFinite(numF) && numF > 0 ? numF : 1000.0));
+  return ((Math.log10(safeF) - Math.log10(F_MIN)) / (Math.log10(F_MAX) - Math.log10(F_MIN))) * width;
 }
 
 function freqForX(x, width) {
@@ -783,7 +846,7 @@ function setHardwareBandArchitecture(bandCount) {
     currentPreset.fullBands = currentPreset.bands.map((b) => ({ ...b }));
   }
 
-  currentPreset.bands = decimateBands(currentPreset.fullBands, activeHardwareBands);
+  currentPreset.bands = sanitizeBandsForDevice(decimateBands(currentPreset.fullBands, activeHardwareBands));
   resetMacroControls(currentPreset.bands);
   updateEqCapsBadge();
   buildControlsUI();
@@ -1012,77 +1075,115 @@ async function applyToDevice(commitFlash = false) {
   const parsedSlot = parseInt(selSlot?.value, 10);
   const slotId = Number.isNaN(parsedSlot) ? 3 : parsedSlot;
 
-  // Automatic First-Commit Stock Safety Snapshot
-  if (commitFlash && connectedHidDevice && !isDemoMode) {
-    if (!hasStockBackup(connectedHidDevice, slotId)) {
-      try {
-        const quirks = detectFirmwareQuirks(connectedHidDevice);
-        const isMoondrop = activeHardwareBands === 9 || isMoondropFreeDsp(connectedHidDevice);
-        const isWalkplay = activeHardwareBands === 8 || activeHardwareBands === 10 || isWalkplayDsp(connectedHidDevice);
-        let currentDacState;
-        if (isWalkplay) {
-          currentDacState = await readWalkplayPeq(connectedHidDevice, activeHardwareBands, 600);
-        } else if (isMoondrop) {
-          currentDacState = await readMoondropReport(connectedHidDevice, 300);
-        } else {
-          currentDacState = await readKtMicroPeq(connectedHidDevice, quirks.requiresCompensate2X);
-        }
-        if (currentDacState && currentDacState.bands && currentDacState.bands.length > 0) {
-          saveStockBackup(connectedHidDevice, slotId, currentDacState);
-          const btnRestore = document.getElementById("btnRestoreStock");
-          if (btnRestore) btnRestore.style.display = "inline-flex";
-          console.log(`[Safety Snapshot] Factory settings snapshotted for Slot ${slotId}`);
-        }
-      } catch (snapErr) {
-        console.warn("Could not capture initial stock snapshot:", snapErr);
-      }
-    }
-  }
-
-  try {
-    // Branch 1: WalkPlay Scheme 11 (8-Band) & Scheme 16 (10-Band) Protocol
-    if (activeHardwareBands === 8 || activeHardwareBands === 10 || isWalkplayDsp(connectedHidDevice)) {
-      const bandCount = activeHardwareBands;
-      const isScheme15 = Boolean(connectedDeviceProfile?.quirks?.includes("walkplay_scheme15")) ||
-        [0x4307, 0x431D, 0x4353, 0x4362, 0x5452, 0xF3D4].includes(connectedHidDevice?.productId);
-      const slot = isScheme15 ? 1 : 101;
-      for (let i = 0; i < bandCount; i++) {
-        const b = currentPreset.bands[i] || { type: "PK", freq: 1000, gain: 0, q: 1.0 };
-        const effGain = b.enabled === false ? 0.0 : b.gain;
-        const pkt = encodeWalkplayFilterPacket(i, b.freq, effGain, b.q, b.type, slot);
-        if (isDemoMode) {
-          console.log(`[Demo Mode WalkPlay Filter ${i} Tx]:`, pkt);
-        } else {
-          await sendSafeHidReport(connectedHidDevice, 0x4b, pkt);
-          await new Promise((r) => setTimeout(r, 20));
-        }
-      }
-
-      // Write global preamp
-      const gainPkt = encodeWalkplayGlobalGain(currentPreset.preamp || 0.0);
-      if (isDemoMode) {
-        console.log("[Demo Mode WalkPlay Preamp Tx]:", gainPkt);
-      } else {
-        await sendSafeHidReport(connectedHidDevice, 0x4b, gainPkt);
-        await new Promise((r) => setTimeout(r, 30));
-      }
-
-      if (commitFlash) {
-        const seq = getWalkplayCommitSequence();
-        for (const cmd of seq) {
-          if (!isDemoMode) {
-            await sendSafeHidReport(connectedHidDevice, 0x4b, cmd);
-            await new Promise((r) => setTimeout(r, 25));
-          }
-        }
-        const stats = recordFlashCommit(connectedHidDevice);
-        updateFlashCounterBadge(connectedHidDevice);
-        showToast(`${bandCount}-Band PEQ saved to WalkPlay NVRAM (Commit #${stats.total})!`);
-      } else {
-        showToast(`${bandCount}-Band PEQ written to WalkPlay live DSP RAM!`);
-      }
+  if (isApplyingToDevice) {
+    if (!commitFlash) {
+      pendingAutoApply = true;
       return;
     }
+    const waitStart = Date.now();
+    while (isApplyingToDevice && Date.now() - waitStart < 1500) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  }
+  if (commitFlash) {
+    pendingAutoApply = false;
+  }
+
+  isApplyingToDevice = true;
+  try {
+    // Automatic First-Commit Stock Safety Snapshot
+    if (commitFlash && connectedHidDevice && !isDemoMode) {
+      if (!hasStockBackup(connectedHidDevice, slotId)) {
+        try {
+          const quirks = detectFirmwareQuirks(connectedHidDevice);
+          const isMoondrop = activeHardwareBands === 9 || isMoondropFreeDsp(connectedHidDevice);
+          const isWalkplay = activeHardwareBands === 8 || activeHardwareBands === 10 || isWalkplayDsp(connectedHidDevice);
+          let currentDacState;
+          if (isWalkplay) {
+            currentDacState = await readWalkplayPeq(connectedHidDevice, activeHardwareBands, 600);
+            await new Promise((r) => setTimeout(r, 50));
+          } else if (isMoondrop) {
+            currentDacState = await readMoondropReport(connectedHidDevice, 300);
+          } else {
+            currentDacState = await readKtMicroPeq(connectedHidDevice, quirks.requiresCompensate2X);
+          }
+          if (currentDacState && currentDacState.bands && currentDacState.bands.length > 0) {
+            const backupSnapshot = isWalkplay
+              ? { ...currentDacState, bands: sanitizeReadbackBands(currentDacState.bands) }
+              : currentDacState;
+            saveStockBackup(connectedHidDevice, slotId, backupSnapshot);
+            const btnRestore = document.getElementById("btnRestoreStock");
+            if (btnRestore) btnRestore.style.display = "inline-flex";
+            console.log(`[Safety Snapshot] Factory settings snapshotted for Slot ${slotId}`);
+          }
+        } catch (snapErr) {
+          console.warn("Could not capture initial stock snapshot:", snapErr);
+        }
+      }
+    }
+
+    try {
+      // Branch 1: WalkPlay Scheme 11 (8-Band) & Scheme 16 (10-Band) Protocol
+      if (activeHardwareBands === 8 || activeHardwareBands === 10 || isWalkplayDsp(connectedHidDevice)) {
+        const bandCount = activeHardwareBands;
+        const isScheme15 = Boolean(connectedDeviceProfile?.quirks?.includes("walkplay_scheme15")) ||
+          [0x4307, 0x431D, 0x4353, 0x4362, 0x5452, 0xF3D4].includes(connectedHidDevice?.productId);
+        const noHighShelf = isNoHighShelfDevice(connectedHidDevice, connectedDeviceProfile);
+        const slot = isScheme15 ? 1 : 101;
+        for (let i = 0; i < bandCount; i++) {
+          const b = currentPreset.bands[i] || { type: "PK", freq: 1000, gain: 0, q: 1.0 };
+          const effGain = b.enabled === false ? 0.0 : b.gain;
+          const rawType = String(b.type || "PK").toUpperCase().replace(/[- ]/g, "_");
+          const txType = noHighShelf && (rawType === "HSQ" || rawType === "HIGH_SHELF" || rawType === "HIGHSHELF") ? "PK" : b.type;
+          const pkt = encodeWalkplayFilterPacket(i, b.freq, effGain, b.q, txType, slot);
+          if (isDemoMode) {
+            console.log(`[Demo Mode WalkPlay Filter ${i} Tx]:`, pkt);
+          } else {
+            await sendSafeHidReport(connectedHidDevice, 0x4b, pkt);
+            await new Promise((r) => setTimeout(r, 20));
+          }
+        }
+
+        // Write global preamp
+        const gainPkt = encodeWalkplayGlobalGain(currentPreset.preamp || 0.0);
+        if (isDemoMode) {
+          console.log("[Demo Mode WalkPlay Preamp Tx]:", gainPkt);
+        } else {
+          await sendSafeHidReport(connectedHidDevice, 0x4b, gainPkt);
+          await new Promise((r) => setTimeout(r, 60));
+        }
+
+        const totalPeak = calculatePeakCompositeGain(currentPreset.bands) + Number(currentPreset.preamp || 0);
+        const clipHint = totalPeak > 0.5
+          ? ` (⚠️ Peak +${totalPeak.toFixed(1)} dBFS — click Auto-Headroom to prevent clipping)`
+          : "";
+
+        if (commitFlash) {
+          const seq = getWalkplayCommitSequence();
+          for (let stepIdx = 0; stepIdx < seq.length; stepIdx++) {
+            const cmd = seq[stepIdx];
+            if (isDemoMode) {
+              console.log(`[Demo Mode WalkPlay Commit ${stepIdx} Tx]:`, cmd);
+            } else {
+              await sendSafeHidReport(connectedHidDevice, 0x4b, cmd);
+              await new Promise((r) => setTimeout(r, stepIdx === 0 ? 50 : 25));
+            }
+          }
+          const stats = recordFlashCommit(connectedHidDevice);
+          updateFlashCounterBadge(connectedHidDevice);
+          showToast(`${bandCount}-Band PEQ saved to WalkPlay NVRAM (Commit #${stats.total})!${clipHint}`);
+        } else {
+          const tempWritePkt = getWalkplayTempWritePacket();
+          if (isDemoMode) {
+            console.log("[Demo Mode WalkPlay TempWrite Tx]:", tempWritePkt);
+          } else {
+            await sendSafeHidReport(connectedHidDevice, 0x4b, tempWritePkt);
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          showToast(`${bandCount}-Band PEQ written to WalkPlay live DSP RAM!${clipHint}`);
+        }
+        return;
+      }
 
     // Branch 2: Moondrop FreeDSP 9-Band Protocol
     if (activeHardwareBands === 9 || isMoondropFreeDsp(connectedHidDevice)) {
@@ -1168,10 +1269,17 @@ async function applyToDevice(commitFlash = false) {
     } else {
       showToast(`PEQ written to Slot ${slotId} live DSP RAM (Instant Audition)!`);
     }
-  } catch (err) {
-    isRebootingPostCommit = false;
-    console.error("Apply error:", err);
-    showToast(`Error communicating with DAC: ${err.message}`);
+    } catch (err) {
+      isRebootingPostCommit = false;
+      console.error("Apply error:", err);
+      showToast(`Error communicating with DAC: ${err.message}`);
+    }
+  } finally {
+    isApplyingToDevice = false;
+    if (pendingAutoApply) {
+      pendingAutoApply = false;
+      setTimeout(() => applyToDevice(false), 20);
+    }
   }
 }
 
@@ -1200,14 +1308,14 @@ async function readFromDevice(silent = false) {
     if (isWalkplay) {
       const res = await readWalkplayPeq(connectedHidDevice, activeHardwareBands);
       if (res && res.bands && res.bands.length > 0) {
-        currentPreset.preamp = res.preamp;
-        currentPreset.bands = res.bands;
-        saveStockBackup(connectedHidDevice, 101, res);
+        currentPreset.preamp = Number.isFinite(res.preamp) ? res.preamp : 0.0;
+        currentPreset.bands = sanitizeReadbackBands(res.bands);
+        saveStockBackup(connectedHidDevice, 101, { preamp: currentPreset.preamp, bands: currentPreset.bands });
         const btnRestore = document.getElementById("btnRestoreStock");
         if (btnRestore) btnRestore.style.display = "inline-flex";
         buildControlsUI();
         renderCurve();
-        if (!silent) showToast(`Successfully read ${res.bands.length} bands from WalkPlay DSP!`);
+        if (!silent) showToast(`Successfully read ${currentPreset.bands.length} bands from WalkPlay DSP!`);
       }
     } else if (isMoondrop) {
       const res = await readMoondropReport(connectedHidDevice);
@@ -1368,7 +1476,7 @@ function restoreStockBackup() {
     slug: `stock_backup_slot${slotId}`,
     description: `Original factory DSP tuning captured prior to NVRAM commit`,
     preamp: stock.preamp ?? 0.0,
-    bands: stock.bands.map((b, i) => ({ ...b, index: i + 1 })),
+    bands: sanitizeReadbackBands(stock.bands),
   };
 
   buildControlsUI();
@@ -1425,10 +1533,12 @@ export async function clearDeviceFlash() {
 function triggerAutoApply() {
   const autoApply = document.getElementById("chkAutoApply")?.checked;
   if (!autoApply) return;
+  const isWalkplay = activeHardwareBands === 8 || activeHardwareBands === 10 || (connectedHidDevice && isWalkplayDsp(connectedHidDevice));
+  const debounceMs = isWalkplay ? 120 : 75;
   clearTimeout(autoApplyTimer);
   autoApplyTimer = setTimeout(() => {
     applyToDevice(false);
-  }, 75);
+  }, debounceMs);
 }
 
 // ── UI Controls & Sync ────────────────────────────────────────────────────────
@@ -1436,6 +1546,7 @@ function buildControlsUI() {
   const container = document.getElementById("controlsContainer");
   if (!container) return;
   container.innerHTML = "";
+  const noHighShelf = isNoHighShelfDevice();
 
   currentPreset.bands.forEach((b, i) => {
     const card = document.createElement("div");
@@ -1452,7 +1563,7 @@ function buildControlsUI() {
         <select id="type_${i}" aria-label="Band ${i + 1} Filter Type" style="width: 100px;">
           <option value="PK" ${b.type === "PK" ? "selected" : ""}>Peaking</option>
           <option value="LSQ" ${b.type === "LSQ" ? "selected" : ""}>Low-Shelf</option>
-          <option value="HSQ" ${b.type === "HSQ" ? "selected" : ""}>High-Shelf</option>
+          <option value="HSQ" ${b.type === "HSQ" ? "selected" : ""} ${noHighShelf ? "disabled" : ""}>${noHighShelf ? "High-Shelf (N/A)" : "High-Shelf"}</option>
         </select>
       </div>
 
@@ -1593,7 +1704,7 @@ function selectPreset(slug) {
   if (!p) return;
   currentPreset = JSON.parse(JSON.stringify(p));
   currentPreset.fullBands = p.bands.map((b) => ({ ...b }));
-  currentPreset.bands = decimateBands(currentPreset.fullBands, activeHardwareBands);
+  currentPreset.bands = sanitizeBandsForDevice(decimateBands(currentPreset.fullBands, activeHardwareBands));
   referenceTargetCurve = null;
 
   if (p.slot_id) {
@@ -1999,7 +2110,7 @@ async function pullCommunityPreset(entry) {
   showToast(`Fetching ${activeHardwareBands}-band PEQ profile for ${entry.name}...`);
   try {
     const { preamp, bands, isOfflineFallback } = await fetchAndParseAutoEqPreset(entry);
-    const optimizedBands = decimateBands(bands, activeHardwareBands);
+    const optimizedBands = sanitizeBandsForDevice(decimateBands(bands, activeHardwareBands));
 
     currentPreset = {
       name: `${entry.name} (${entry.source})`,
@@ -2663,9 +2774,10 @@ window.addEventListener("DOMContentLoaded", () => {
           preamp: currentPreset.preamp,
         };
         showTargetOverlay = true;
-        currentPreset.bands = decimateBands(currentPreset.bands, activeHardwareBands);
+        currentPreset.bands = sanitizeBandsForDevice(decimateBands(currentPreset.bands, activeHardwareBands));
         showToast(`Imported ${currentPreset.fullBands.length}-band curve: optimized into ${activeHardwareBands} hardware biquads.`);
       } else {
+        currentPreset.bands = sanitizeBandsForDevice(currentPreset.bands);
         referenceTargetCurve = null;
         showToast(`Loaded preset "${currentPreset.name}" (${currentPreset.bands.length} bands)`);
       }

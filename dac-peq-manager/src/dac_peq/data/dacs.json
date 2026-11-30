@@ -70,7 +70,7 @@
       "quirks": [
         "walkplay_scheme11",
         "8_bands",
-        "compensate2x"
+        "noHighShelf"
       ],
       "recommendation": "Crinacle $9.99 dongle featuring 8-band hardware PEQ. Physically tested and verified working on real hardware by demomanca.",
       "resolution": "24-bit / 96 kHz",
@@ -96,8 +96,7 @@
       "pid_hex": "0x43CC",
       "quirks": [
         "walkplay_scheme16",
-        "10_bands",
-        "compensate2x"
+        "10_bands"
       ],
       "recommendation": "Crinacle flagship dongle featuring 10-band hardware PEQ. Physically tested and verified working on real hardware by demomanca.",
       "resolution": "32-bit / 384 kHz",
@@ -517,8 +516,7 @@
       "pid_hex": "0x4307",
       "quirks": [
         "walkplay_scheme15",
-        "10_bands",
-        "compensate2x"
+        "10_bands"
       ],
       "recommendation": "Dual CS43131 flagship dongle with 10-band hardware PEQ (WalkPlay Scheme 15).",
       "resolution": "32-bit / 768 kHz, DSD256",
@@ -544,8 +542,7 @@
       "pid_hex": "0x431D",
       "quirks": [
         "walkplay_scheme15",
-        "10_bands",
-        "compensate2x"
+        "10_bands"
       ],
       "recommendation": "Dual CS43131 flagship dongle with 10-band hardware PEQ (WalkPlay Scheme 15).",
       "resolution": "32-bit / 768 kHz, DSD256",
@@ -570,8 +567,7 @@
       "pid_hex": "0xF3D4",
       "quirks": [
         "walkplay_scheme15",
-        "8_bands",
-        "compensate2x"
+        "8_bands"
       ],
       "recommendation": "Compact dual CS43131 dongle with 8-band hardware PEQ (WalkPlay Scheme 15). Physical VID:PID 0x3302:0xF3D4 verified on hardware.",
       "resolution": "32-bit / 384 kHz, DSD256",
@@ -596,8 +592,7 @@
       "pid_hex": "0x4362",
       "quirks": [
         "walkplay_scheme15",
-        "8_bands",
-        "compensate2x"
+        "8_bands"
       ],
       "recommendation": "Truthear official Type-C DSP upgrade cable with 8-band hardware PEQ (WalkPlay Scheme 15).",
       "resolution": "32-bit / 384 kHz",

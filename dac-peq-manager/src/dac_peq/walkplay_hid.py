@@ -97,23 +97,50 @@ class MockWalkPlayDevice:
         self.is_open = False
 
 
-def compute_walkplay_biquad(freq: float, gain: float, q: float) -> bytes:
+def compute_walkplay_biquad(freq: float, gain: float, q: float, filter_type: str = "PK") -> bytes:
     """Compute 20-byte Q2.30 biquad coefficient array at 96 kHz sampling rate."""
-    if abs(gain) < 1e-6:
-        return bytes(20)
+    if not math.isfinite(freq) or freq <= 0.0 or not math.isfinite(q) or q <= 0.0:
+        return struct.pack("<5i", 1073741824, 0, 0, 0, 0)
 
+    ftype = str(filter_type or "PK").upper().replace("-", "_").replace(" ", "_")
     a = 10.0 ** (gain / 40.0)
     w0 = (freq * 2.0 * math.pi) / 96000.0
     sinw0 = math.sin(w0)
     cosw0 = math.cos(w0)
     alpha = sinw0 / (2.0 * max(q, 0.01))
 
-    b0 = 1.0 + alpha * a
-    b1 = -2.0 * cosw0
-    b2 = 1.0 - alpha * a
-    a0 = 1.0 + alpha / a
-    a1 = -2.0 * cosw0
-    a2 = 1.0 - alpha / a
+    if ftype in ("LSQ", "LOW_SHELF", "LOWSHELF"):
+        two_sqrt_a_alpha = 2.0 * math.sqrt(a) * alpha
+        a_plus_1 = a + 1.0
+        a_minus_1 = a - 1.0
+        b0 = a * (a_plus_1 - a_minus_1 * cosw0 + two_sqrt_a_alpha)
+        b1 = 2.0 * a * (a_minus_1 - a_plus_1 * cosw0)
+        b2 = a * (a_plus_1 - a_minus_1 * cosw0 - two_sqrt_a_alpha)
+        a0 = a_plus_1 + a_minus_1 * cosw0 + two_sqrt_a_alpha
+        a1 = -2.0 * (a_minus_1 + a_plus_1 * cosw0)
+        a2 = a_plus_1 + a_minus_1 * cosw0 - two_sqrt_a_alpha
+    # HSQ intentionally falls through to the PK Q2.30 formula (WalkPlay computes shelves from type_id=3; protocolmax.log L173).
+    elif ftype in ("LP", "LOW_PASS", "LOWPASS"):
+        b0 = (1.0 - cosw0) / 2.0
+        b1 = 1.0 - cosw0
+        b2 = (1.0 - cosw0) / 2.0
+        a0 = 1.0 + alpha
+        a1 = -2.0 * cosw0
+        a2 = 1.0 - alpha
+    elif ftype in ("HP", "HIGH_PASS", "HIGHPASS"):
+        b0 = (1.0 + cosw0) / 2.0
+        b1 = -(1.0 + cosw0)
+        b2 = (1.0 + cosw0) / 2.0
+        a0 = 1.0 + alpha
+        a1 = -2.0 * cosw0
+        a2 = 1.0 - alpha
+    else:
+        b0 = 1.0 + alpha * a
+        b1 = -2.0 * cosw0
+        b2 = 1.0 - alpha * a
+        a0 = 1.0 + alpha / a
+        a1 = -2.0 * cosw0
+        a2 = 1.0 - alpha / a
 
     scale = 1073741824.0  # 2^30
     i_b0 = round(b0 / a0 * scale)
@@ -134,11 +161,18 @@ def encode_walkplay_filter_packet(
     slot: int = 101,
 ) -> bytes:
     """Encode a 37-byte WalkPlay filter packet."""
-    type_map = {"LSQ": 1, "PK": 2, "PEAK": 2, "PEAKING": 2, "HSQ": 3, "LP": 4, "HP": 5}
-    type_id = type_map.get(filter_type.upper(), 2)
+    type_map = {
+        "LSQ": 1, "LOW_SHELF": 1, "LOWSHELF": 1,
+        "PK": 2, "PEAK": 2, "PEAKING": 2,
+        "HSQ": 3, "HIGH_SHELF": 3, "HIGHSHELF": 3,
+        "LP": 4, "LOW_PASS": 4, "LOWPASS": 4,
+        "HP": 5, "HIGH_PASS": 5, "HIGHPASS": 5,
+    }
+    norm_type = str(filter_type or "PK").upper().replace("-", "_").replace(" ", "_")
+    type_id = type_map.get(norm_type, 2)
 
     header = bytes([0x01, 0x09, 0x18, 0x00, filter_idx & 0xFF, 0x00, 0x00])
-    biquad = compute_walkplay_biquad(freq, gain, q)
+    biquad = compute_walkplay_biquad(freq, gain, q, norm_type)
 
     # No silent clamping: reached only after safety.validate_band has accepted the band.
     freq_u16 = int(round(freq))
@@ -198,6 +232,8 @@ def encode_walkplay_global_gain(gain_db: float) -> bytes:
 
 # Known WalkPlay Vendor & Product IDs
 WALKPLAY_VID = 0x3302
+WALKPLAY_TEMP_WRITE_PACKET = bytes([0x01, 0x0A, 0x04, 0x00, 0x00, 0xFF, 0xFF, 0x00])
+WALKPLAY_FLASH_EQ_PACKET = bytes([0x01, 0x01, 0x01, 0x00])
 KNOWN_WALKPLAY_DEVICES = [
     (0x3302, 0xC20F),  # CrinEar Protocol Micro
     (0x3302, 0x43CC),  # CrinEar Protocol Max
@@ -298,7 +334,15 @@ class WalkPlayDSPDevice(BaseDSPDevice):
         for i, b in enumerate(bands):
             safety.validate_band(self.architecture_name, i, float(b.get("freq", 1000.0)), float(b.get("gain", 0.0)), float(b.get("q", 1.0)))
 
-        default_slot = 1 if self.product_id in (self.TRUTHEAR_KEYX_PID, 0x4307, 0x431D, self.TANCHJIM_STARGATE2_PID, self.TANCHJIM_STARGATE2_REALTEK_PID, self.TANCHJIM_STARGATE2_CONFIRMED_PID) else 101
+        entry = safety.match_device(
+            safety.load_table(),
+            self.vendor_id or self.CRINEAR_VID,
+            self.product_id or self.PROTOCOL_MICRO_PID,
+        )
+        quirks = entry.get("quirks", []) if entry else []
+        no_high_shelf = "noHighShelf" in quirks or "walkplay_scheme11" in quirks
+
+        default_slot = 1 if ("walkplay_scheme15" in quirks or self.product_id in (self.TRUTHEAR_KEYX_PID, 0x4307, 0x431D, self.TANCHJIM_STARGATE2_PID, self.TANCHJIM_STARGATE2_REALTEK_PID, self.TANCHJIM_STARGATE2_CONFIRMED_PID)) else 101
         slot = preset.get("slot_id", default_slot)
         preamp = float(preset.get("preamp", 0.0))
 
@@ -306,31 +350,34 @@ class WalkPlayDSPDevice(BaseDSPDevice):
         for i, band in enumerate(bands):
             enabled = band.get("enabled", True)
             eff_gain = float(band.get("gain", 0.0)) if enabled else 0.0
+            raw_type = str(band.get("type", "PK")).upper().replace("-", "_").replace(" ", "_")
+            tx_type = "PK" if (no_high_shelf and raw_type in ("HSQ", "HIGH_SHELF", "HIGHSHELF")) else str(band.get("type", "PK"))
             pkt = encode_walkplay_filter_packet(
                 filter_idx=i,
                 freq=float(band.get("freq", 1000)),
                 gain=eff_gain,
                 q=float(band.get("q", 1.0)),
-                filter_type=str(band.get("type", "PK")),
+                filter_type=tx_type,
                 slot=slot,
             )
             self._dev.write([self.REPORT_ID] + list(pkt))
-            time.sleep(0.01)
+            if not self.use_mock:
+                time.sleep(0.01)
 
         # Set global preamp
         gain_pkt = encode_walkplay_global_gain(preamp)
         self._dev.write([self.REPORT_ID] + list(gain_pkt))
-        time.sleep(0.02)
+        if not self.use_mock:
+            time.sleep(0.05)
 
-        # Commit sequence if requested
+        # Flush filter registers into active DSP RAM on both live apply and flash commit.
+        self._dev.write([self.REPORT_ID] + list(WALKPLAY_TEMP_WRITE_PACKET))
+        if not self.use_mock:
+            time.sleep(0.05)
+
+        # Commit to NVRAM if requested (never send 0x05/0x17 ERASE/RESTORE helpers).
         if commit_flash:
-            self._dev.write([self.REPORT_ID, 0x01, 0x05, 0x00])
-            time.sleep(0.01)
-            self._dev.write([self.REPORT_ID, 0x01, 0x17, 0x00])
-            time.sleep(0.01)
-            self._dev.write([self.REPORT_ID, 0x01, 0x0A, 0x04, 0x00, 0x00, 0xFF, 0xFF, 0x00])
-            time.sleep(0.02)
-            self._dev.write([self.REPORT_ID, 0x01, 0x01, 0x01, 0x00])
+            self._dev.write([self.REPORT_ID] + list(WALKPLAY_FLASH_EQ_PACKET))
 
     def read_current_peq(self, compensate_2x: bool = False) -> Dict[str, Any]:
         if isinstance(self._dev, MockWalkPlayDevice):

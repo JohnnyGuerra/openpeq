@@ -23,6 +23,8 @@ pub struct DeviceEntry {
     pub name: String,
     pub chipset: String,
     pub architecture: String,
+    #[serde(default)]
+    pub quirks: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

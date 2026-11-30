@@ -1251,3 +1251,206 @@ def test_select_best_hid_device_prefers_dsp_collection():
     res = run_node_eval(js_code)
     assert res["isDspDev"] is True, "Must choose DSP collection over consumer control collection"
 
+
+def test_walkplay_zero_gain_biquad_and_shelf_math():
+    """Verify computeWalkplayBiquad emits exact unity biquad at 0 dB, LSQ shelf coeffs, and HSQ capture parity."""
+    js_code = """
+    import { computeWalkplayBiquad } from "./modules/hid_transport.js";
+
+    const zeroPk = Array.from(computeWalkplayBiquad(50, 0, 0.7, "PK"));
+    const pkLow = Array.from(computeWalkplayBiquad(100, 2.0, 0.7, "PK"));
+    const lsqLow = Array.from(computeWalkplayBiquad(100, 2.0, 0.7, "LSQ"));
+    const hsqCapture = Array.from(computeWalkplayBiquad(19000, 2.0, 1.2, "HSQ"));
+    const extremeLsq = Array.from(computeWalkplayBiquad(1000, 12.0, 10.0, "LSQ"));
+    const extremeHsq = Array.from(computeWalkplayBiquad(10000, 12.0, 10.0, "HSQ"));
+
+    console.log(JSON.stringify({
+      zeroPk,
+      lsqDiffers: JSON.stringify(lsqLow) !== JSON.stringify(pkLow),
+      hsqCapture,
+      extremeLenOk: extremeLsq.length === 20 && extremeHsq.length === 20
+    }));
+    """
+    res = run_node_eval(js_code)
+    assert res["zeroPk"] == [0, 0, 0, 64, 96, 151, 76, 128, 112, 149, 179, 63, 160, 104, 179, 127, 144, 106, 76, 192]
+    assert any(b != 0 for b in res["zeroPk"])
+    assert res["lsqDiffers"] is True
+    assert res["hsqCapture"] == [197, 170, 79, 68, 58, 86, 143, 225, 48, 90, 99, 26, 198, 169, 112, 30, 12, 251, 76, 225]
+    assert res["extremeLenOk"] is True
+
+
+def test_walkplay_commit_and_temp_write_sequences():
+    """Verify WalkPlay commit omits destructive 0x05/0x17 and exposes 0x0A TEMP_WRITE for live apply."""
+    js_code = """
+    import { getWalkplayCommitSequence, getWalkplayTempWritePacket } from "./modules/hid_transport.js";
+
+    const tempWrite = Array.from(getWalkplayTempWritePacket());
+    const commitSeq = getWalkplayCommitSequence().map(p => Array.from(p));
+
+    console.log(JSON.stringify({ tempWrite, commitSeq }));
+    """
+    res = run_node_eval(js_code)
+    assert res["tempWrite"] == [0x01, 0x0A, 0x04, 0x00, 0x00, 0xFF, 0xFF, 0x00]
+    assert res["commitSeq"] == [
+        [0x01, 0x0A, 0x04, 0x00, 0x00, 0xFF, 0xFF, 0x00],
+        [0x01, 0x01, 0x01, 0x00],
+    ]
+    assert all(pkt[1] not in (0x05, 0x17) for pkt in res["commitSeq"])
+
+
+def test_walkplay_scheme11_hsq_sanitization_and_quirks():
+    """Verify Protocol Micro coerces HSQ to PK and does not enable compensate2x; Protocol Max keeps HSQ."""
+    js_code = """
+    globalThis.window = { addEventListener: () => {} };
+    globalThis.document = { querySelector: () => null, getElementById: () => null };
+
+    const { isNoHighShelfDevice, sanitizeBandsForDevice } = await import("./app.js");
+    const { detectFirmwareQuirks } = await import("./modules/hid_transport.js");
+
+    const micro = { vendorId: 0x3302, productId: 0xc20f, productName: "Protocol Micro" };
+    const maxDev = { vendorId: 0x3302, productId: 0x43cc, productName: "Protocol Max" };
+
+    const bands = [
+      { type: "LSQ", freq: 60, gain: 2.0, q: 0.71 },
+      { type: "PK", freq: 1000, gain: -1.5, q: 1.4 },
+      { type: "HSQ", freq: 12500, gain: 0.0, q: 0.71 },
+    ];
+
+    const microSanitized = sanitizeBandsForDevice(bands, micro, null);
+    const maxSanitized = sanitizeBandsForDevice(bands, maxDev, null);
+    const microQuirks = detectFirmwareQuirks(micro);
+    const maxQuirks = detectFirmwareQuirks(maxDev);
+
+    console.log(JSON.stringify({
+      microNoHsq: isNoHighShelfDevice(micro, null),
+      maxNoHsq: isNoHighShelfDevice(maxDev, null),
+      microTypes: microSanitized.map(b => b.type),
+      maxTypes: maxSanitized.map(b => b.type),
+      microNeeds2x: microQuirks.requiresCompensate2X,
+      maxNeeds2x: maxQuirks.requiresCompensate2X
+    }));
+    """
+    res = run_node_eval(js_code)
+    assert res["microNoHsq"] is True
+    assert res["maxNoHsq"] is False
+    assert res["microTypes"] == ["LSQ", "PK", "PK"]
+    assert res["maxTypes"] == ["LSQ", "PK", "HSQ"]
+    assert res["microNeeds2x"] is False
+    assert res["maxNeeds2x"] is False
+
+
+def test_walkplay_readback_enabled_flag_and_slice_safety():
+    """Verify decodeWalkplayFilterPacket sets enabled=false on unset bands and readWalkplayPeq respects DataView byteOffset."""
+    js_code = """
+    import { decodeWalkplayFilterPacket, encodeWalkplayFilterPacket, readWalkplayPeq } from "./modules/hid_transport.js";
+
+    const unset = new Uint8Array(37);
+    unset[0] = 0x80; unset[1] = 0x09; unset[4] = 2;
+    unset[27] = 0xff; unset[28] = 0xff; unset[29] = 0xff; unset[30] = 0xff;
+    unset[31] = 0xff; unset[32] = 0xff;
+
+    const zeroFreq = new Uint8Array(37);
+    zeroFreq[0] = 0x80; zeroFreq[1] = 0x09; zeroFreq[4] = 3;
+
+    const decodedUnset = decodeWalkplayFilterPacket(unset);
+    const decodedZero = decodeWalkplayFilterPacket(zeroFreq);
+
+    // Build a shared buffer with non-zero byteOffset to verify DataView slicing in readWalkplayPeq
+    const backing = new Uint8Array(256);
+    const validPkt = encodeWalkplayFilterPacket(0, 1000, 2.5, 1.5, "PK", 101);
+    validPkt[0] = 0x80;
+    const offset = 17;
+    backing.set(validPkt, offset);
+    const sliceDv = new DataView(backing.buffer, offset, 37);
+
+    // Unrelated report (dir=0x01 instead of 0x80) should be ignored
+    const spuriousPkt = encodeWalkplayFilterPacket(0, 250, -4.0, 2.0, "PK", 101);
+
+    let listeners = [];
+    const mockDev = {
+      addEventListener: (evt, cb) => { if (evt === "inputreport") listeners.push(cb); },
+      removeEventListener: (evt, cb) => { listeners = listeners.filter(x => x !== cb); },
+      sendReport: async (id, data) => {
+        if (data[0] === 0x80 && data[1] === 0x09 && data[4] === 0) {
+          for (const cb of [...listeners]) {
+            cb({ data: new DataView(spuriousPkt.buffer) });
+            cb({ data: sliceDv });
+          }
+        }
+      }
+    };
+
+    const readRes = await readWalkplayPeq(mockDev, 1, 150);
+    console.log(JSON.stringify({ decodedUnset, decodedZero, readRes }));
+    """
+    res = run_node_eval(js_code)
+    assert res["decodedUnset"]["enabled"] is False
+    assert res["decodedUnset"]["disabled"] is True
+    assert res["decodedZero"]["enabled"] is False
+    assert res["decodedZero"]["disabled"] is True
+    assert len(res["readRes"]["bands"]) == 1
+    assert res["readRes"]["bands"][0]["freq"] == 1000
+    assert abs(res["readRes"]["bands"][0]["gain"] - 2.5) < 0.02
+    assert res["readRes"]["bands"][0]["enabled"] is True
+
+
+def test_walkplay_biquad_python_js_byte_parity():
+    """Verify exact byte-for-byte parity between Python and JS computeWalkplayBiquad across PK, LSQ, HSQ."""
+    from dac_peq.walkplay_hid import compute_walkplay_biquad
+
+    cases = [
+        (50.0, 0.0, 0.7, "PK"),
+        (500.0, 8.0, 1.5, "PK"),
+        (100.0, 2.0, 0.7, "LSQ"),
+        (10000.0, -3.5, 0.71, "HSQ"),
+    ]
+    js_code = f"""
+    import {{ computeWalkplayBiquad }} from "./modules/hid_transport.js";
+    const cases = {json.dumps(cases)};
+    const out = cases.map(([f, g, q, t]) => Array.from(computeWalkplayBiquad(f, g, q, t)));
+    console.log(JSON.stringify({{ out }}));
+    """
+    js_out = run_node_eval(js_code)["out"]
+    for case, js_bytes in zip(cases, js_out):
+        py_bytes = list(compute_walkplay_biquad(*case))
+        assert py_bytes == js_bytes, f"Mismatch for {case}: py={py_bytes} js={js_bytes}"
+
+
+def test_walkplay_sanitize_readback_and_stock_backup():
+    """Verify sanitizeReadbackBands heals legacy blank slots, preserves muted valid bands, coerces Scheme 11 HSQ, and passes guardWrite."""
+    js_code = """
+    globalThis.window = { addEventListener: () => {} };
+    globalThis.document = { querySelector: () => null, getElementById: () => null };
+
+    const { sanitizeReadbackBands } = await import("./app.js");
+    const { guardWrite, matchDevice, getTable } = await import("./modules/safety_guard.js");
+
+    const table = getTable();
+    const micro = { vendorId: 0x3302, productId: 0xc20f, productName: "Protocol Micro" };
+    const maxDev = { vendorId: 0x3302, productId: 0x43cc, productName: "Protocol Max" };
+    const microEntry = matchDevice(table, micro.vendorId, micro.productId, micro.productName);
+
+    const legacyStock = [
+      { freq: 0, gain: 0, q: 0, type: "PK", disabled: true },
+      { freq: 1000, gain: 3.0, q: 1.4, type: "PK", enabled: false },
+      { freq: 12500, gain: 2.0, q: 0.71, type: "HSQ", enabled: true },
+    ];
+
+    const microSanitized = sanitizeReadbackBands(legacyStock, micro, null);
+    const maxSanitized = sanitizeReadbackBands(legacyStock, maxDev, null);
+    const guard = guardWrite(table, microEntry, microSanitized);
+
+    console.log(JSON.stringify({ microSanitized, maxSanitized, guard }));
+    """
+    res = run_node_eval(js_code)
+    micro_bands = res["microSanitized"]
+    max_bands = res["maxSanitized"]
+    assert micro_bands[0] == {"index": 1, "type": "PK", "freq": 50, "gain": 0, "q": 1, "enabled": False}
+    assert micro_bands[1]["freq"] == 1000
+    assert micro_bands[1]["gain"] == 3
+    assert micro_bands[1]["q"] == 1.4
+    assert micro_bands[1]["enabled"] is False
+    assert micro_bands[2]["type"] == "PK"
+    assert max_bands[2]["type"] == "HSQ"
+    assert res["guard"]["ok"] is True, f"Expected guardWrite ok, got {res['guard']}"
+
