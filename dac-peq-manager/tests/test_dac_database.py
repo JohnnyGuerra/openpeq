@@ -64,6 +64,15 @@ def test_dac_database_lookup():
     assert stargate_named.id == "tanchjim_stargate_ii"
     assert stargate_named.id != "tanchjim_space_pro"
 
+    # Kiwi Ears AD1 (0x3302:0x20E3) -> KTMicro KT02H20 5-band with CTIA TRRS mic
+    ad1 = db.lookup(0x3302, 0x20E3)
+    assert ad1 is not None
+    assert ad1.id == "kiwi_ears_ad1"
+    assert ad1.name == "Kiwi Ears AD1"
+    assert ad1.architecture == "ktmicro_dsp"
+    assert ad1.flashable is True
+    assert ad1.trrs_mic is True
+
 
 def test_dac_database_lookup_by_string():
     db = DACDatabase()
@@ -178,4 +187,14 @@ def test_dac_eq_capabilities_schema():
     moondrop = db.lookup(0x31B2, 0x0112)
     assert moondrop is not None
     assert moondrop.eq_capabilities["max_bands"] == 9
+
+    # Kiwi Ears AD1 (0x3302:0x20E3) -> 5 bands, no_pregain=True, blocks 0x11 and 0x66
+    ad1 = db.lookup(0x3302, 0x20E3)
+    assert ad1 is not None
+    caps_ad1 = ad1.eq_capabilities
+    assert caps_ad1["max_bands"] == 5
+    assert caps_ad1["no_pregain"] is True
+    assert caps_ad1["supports_hardware_preamp"] is False
+    assert "0x11" in caps_ad1["blocked_registers"]
+    assert "0x66" in caps_ad1["blocked_registers"]
 

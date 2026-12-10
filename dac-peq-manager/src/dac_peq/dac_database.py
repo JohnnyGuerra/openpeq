@@ -49,7 +49,7 @@ class DACInfo:
 
     @property
     def is_hardware_flashable(self) -> bool:
-        return self.flashable and self.architecture in ("ktmicro_dsp", "moondrop_dsp", "walkplay_dsp")
+        return self.flashable and self.architecture in ("ktmicro_dsp", "moondrop_dsp", "moondrop_gen1_dsp", "walkplay_dsp")
 
     @property
     def is_fixed_mask_rom(self) -> bool:
@@ -114,11 +114,11 @@ def get_architecture_eq_capabilities(
             "blocked_registers": [],
         }
 
-    if arch == "moondrop_dsp":
+    if arch in ("moondrop_dsp", "moondrop_gen1_dsp"):
         return {
             "max_bands": hardware_bands or 9,
             "gain_range_db": gain_range,
-            "gain_step_db": 0.1,
+            "gain_step_db": 1.0 if arch == "moondrop_gen1_dsp" else 0.1,
             "q_range": ranges,
             "q_step": 0.05,
             "supported_filter_types": ["PK", "LSQ", "HSQ"],

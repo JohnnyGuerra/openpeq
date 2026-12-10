@@ -118,6 +118,39 @@ fn test_allegro_mini_guardrail_omits_preamp_register_0x66() {
 }
 
 #[test]
+fn test_kiwi_ears_ad1_guardrail_omits_preamp_register_0x66() {
+    let preset = PeqPreset {
+        name: "AD1 Test".into(),
+        description: None,
+        preamp: -3.0,
+        slot_id: Some(3),
+        bands: vec![BiquadBand::new(FilterType::Peaking, 1000.0, 1.0, 1.0)],
+        full_bands: None,
+    };
+
+    // For Kiwi Ears AD1 (0x3302:0x20E3), register 0x66 must NOT be emitted due to noPregain quirk
+    let reports = encode_preset_payload(&preset, 0x3302, 0x20E3, 3, true, true)
+        .expect("Payload generation failed");
+
+    // 5 band pairs (10 reports) + slot 0x24 (1) + commit 0x53 (1) = 12 reports
+    assert_eq!(reports.len(), 12);
+
+    for r in &reports {
+        let bytes = r.as_bytes();
+        assert_ne!(bytes[1], REG_PREAMP, "Register 0x66 write detected on Kiwi Ears AD1!");
+        assert_ne!(bytes[1], REG_FILTER, "Register 0x11 write detected on Kiwi Ears AD1!");
+    }
+
+    // Band 1 register 0x26 should carry halved frequency (1000 / 2 = 500 Hz -> 0x01F4 LE)
+    let band1_gf = reports.iter().find(|r| r.as_bytes()[1] == 0x26).unwrap().as_bytes();
+    assert_eq!(u16::from_le_bytes([band1_gf[9], band1_gf[10]]), 500);
+
+    let last = reports.last().unwrap().as_bytes();
+    assert_eq!(last[0], RPT_ID);
+    assert_eq!(last[5], CMD_COMMIT);
+}
+
+#[test]
 fn test_ktmicro_zero_db_preamp_writes_register_0x66() {
     let preset = PeqPreset {
         name: "Zero Preamp Test".into(),

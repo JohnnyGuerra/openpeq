@@ -1098,7 +1098,7 @@ console.log(JSON.stringify({
   unknown_arch,
 }));
 """)
-    assert out["devices"] == 43
+    assert out["devices"] == 45
     assert out["walkplay"] == {"freq_max_hz": 20000, "q_min": 0.1, "q_max": 10.0,
                                 "gain_min_db": -12.0, "gain_max_db": 12.0}
     assert out["unknown_arch"] is None
@@ -1883,6 +1883,197 @@ def test_star_delight_prompt_elements_and_lifecycle():
     assert res["dismissedAfter"] == "true"
     assert res["hasShowClassAfterDismiss"] is False
     assert res["isStaleStillThere"] is True
+
+
+def test_web_kiwi_ears_ad1_routing_and_guard():
+    """Verify Kiwi Ears AD1 (0x3302:0x20E3) resolves to ktmicro_dsp, not walkplay_dsp, in Web Flasher."""
+    res = run_node_eval("""
+    import { readFileSync } from "node:fs";
+    import { guardWrite, matchDevice } from "./modules/safety_guard.js";
+    import { detectFirmwareQuirks, isMoondropFreeDsp, isWalkplayDsp } from "./modules/hid_transport.js";
+
+    const table = JSON.parse(readFileSync("dacs.json", "utf8"));
+    const dev = { vendorId: 0x3302, productId: 0x20e3, productName: "AD1" };
+    const entry = matchDevice(table, dev.vendorId, dev.productId, dev.productName);
+    const validBands = [
+      { type: "LSQ", freq: 60, gain: 2.0, q: 0.71 },
+      { type: "PK", freq: 250, gain: -1.5, q: 1.2 },
+      { type: "PK", freq: 1000, gain: 0.0, q: 1.0 },
+      { type: "PK", freq: 3500, gain: 1.5, q: 1.4 },
+      { type: "HSQ", freq: 10000, gain: -1.0, q: 0.71 },
+    ];
+    console.log(JSON.stringify({
+      entry,
+      isWalkplay: isWalkplayDsp(dev),
+      isMoondrop: isMoondropFreeDsp(dev),
+      quirks: detectFirmwareQuirks(dev),
+      guard: guardWrite(table, entry, validBands),
+    }));
+    """)
+    assert res["entry"] is not None
+    assert res["entry"]["id"] == "kiwi_ears_ad1"
+    assert res["entry"]["architecture"] == "ktmicro_dsp"
+    assert "noPregain" in res["entry"]["quirks"]
+    assert res["isWalkplay"] is False
+    assert res["isMoondrop"] is False
+    assert res["quirks"]["requiresCompensate2X"] is True
+    assert res["guard"]["ok"] is True
+
+    # Verify UI displays "Kiwi Ears AD1" (never bare "AD1") via findDacInDatabase and initializeDevice
+    ui_res = run_node_eval("""
+    import { readFileSync } from "node:fs";
+    const store = {};
+    globalThis.localStorage = {
+      getItem: (k) => store[k] || null,
+      setItem: (k, v) => { store[k] = String(v); },
+      removeItem: (k) => { delete store[k]; },
+    };
+    globalThis.window = {
+      addEventListener: () => {},
+      matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+    };
+    const elements = new Map();
+    const getStub = (id) => {
+      if (!elements.has(id)) {
+        elements.set(id, {
+          id,
+          className: "",
+          innerHTML: "",
+          textContent: "",
+          value: id === "selHardwareSlot" ? "3" : "",
+          checked: false,
+          disabled: false,
+          style: {},
+          classList: { add() {}, remove() {}, contains() { return false; } },
+        });
+      }
+      return elements.get(id);
+    };
+    globalThis.document = {
+      querySelector: () => null,
+      getElementById: (id) => getStub(id),
+    };
+    const { setTable } = await import("./modules/safety_guard.js");
+    setTable(JSON.parse(readFileSync("dacs.json", "utf8")));
+    const { findDacInDatabase, getConnectedDeviceProfile, initializeDevice } = await import("./app.js");
+
+    const mockAd1 = {
+      vendorId: 0x3302,
+      productId: 0x20e3,
+      productName: "AD1",
+      opened: true,
+      open: async () => {},
+    };
+    const found = findDacInDatabase(mockAd1.vendorId, mockAd1.productId, mockAd1.productName);
+    await initializeDevice(mockAd1, true);
+    const profile = getConnectedDeviceProfile();
+    console.log(JSON.stringify({
+      foundName: found?.name || null,
+      profileName: profile?.name || null,
+      badgeHtml: getStub("deviceBadge").innerHTML,
+      badgeClass: getStub("deviceBadge").className,
+    }));
+    """)
+    assert ui_res["foundName"] == "Kiwi Ears AD1"
+    assert ui_res["profileName"] == "Kiwi Ears AD1"
+    assert "Kiwi Ears AD1 (KTMicro KT02H20) - Ready" in ui_res["badgeHtml"]
+    assert "AD1 (0x3302:0x20E3)" not in ui_res["badgeHtml"]
+    assert "connected" in ui_res["badgeClass"]
+
+
+def test_web_moondrop_freedsp_gen1_filter_guard_and_codec():
+    """Verify Moondrop FreeDSP 1st Gen (0x35D8:0x1496) WebHID filter, safety guard, and Q2.22 frame encoder."""
+    res = run_node_eval("""
+    import { readFileSync } from "node:fs";
+    import { guardWrite, matchDevice } from "./modules/safety_guard.js";
+    import {
+      KTMICRO_FILTERS,
+      isMoondropFreeDsp,
+      isMoondropGen1Dsp,
+      isWalkplayDsp,
+      MOONDROP_GEN1_REPORT_ID,
+      MOONDROP_GEN1_PAYLOAD_LEN,
+      encodeMoondropGen1Gain24,
+      computeMoondropGen1Biquad,
+      encodeMoondropGen1Packets,
+    } from "./modules/hid_transport.js";
+
+    const table = JSON.parse(readFileSync("dacs.json", "utf8"));
+    const dev = { vendorId: 0x35d8, productId: 0x1496, productName: "FreeDSP" };
+    const entry = matchDevice(table, dev.vendorId, dev.productId, dev.productName);
+    const hasFilter = KTMICRO_FILTERS.some((f) => f.vendorId === 0x35d8);
+
+    const bands = [
+      { type: "LSQ", freq: 100, gain: 3.0, q: 0.71, enabled: true },
+      { type: "PK", freq: 1000, gain: -3.0, q: 1.4, enabled: true },
+      { type: "HSQ", freq: 8000, gain: 4.0, q: 0.71, enabled: false },
+    ];
+    const guardOk = guardWrite(table, entry, bands);
+    const guardBadQ = guardWrite(table, entry, [{ type: "PK", freq: 1000, gain: 2.0, q: 0.1 }]);
+
+    const pktsCommit = encodeMoondropGen1Packets(bands, -3.0, true);
+    const pktsRam = encodeMoondropGen1Packets(bands, 0.0, false);
+
+    const unityBq = computeMoondropGen1Biquad("PK", 1000, 0.0, 1.0, 48000.0);
+    const negGain24 = encodeMoondropGen1Gain24(-3.0);
+
+    // Inspect commit frame (last packet) dword[0] == 0xff
+    const commitFrame = pktsCommit[pktsCommit.length - 1];
+    const commitView = new DataView(commitFrame.buffer, commitFrame.byteOffset, commitFrame.byteLength);
+    const commitDword = commitView.getInt32(9, true);
+
+    // Inspect band 3 metadata (disabled -> gain 0) at packet index 3 (1 select + band 1 + band 2 + band 3)
+    const band3Meta = pktsCommit[3];
+    const band3View = new DataView(band3Meta.buffer, band3Meta.byteOffset, band3Meta.byteLength);
+    const band3Gain = band3View.getInt32(9 + 5 * 4, true);
+
+    console.log(JSON.stringify({
+      hasFilter,
+      entryId: entry?.id || null,
+      entryArch: entry?.architecture || null,
+      isGen1: isMoondropGen1Dsp(dev),
+      isLegacyMoondrop: isMoondropFreeDsp(dev),
+      isWalkplay: isWalkplayDsp(dev),
+      guardOk: guardOk.ok,
+      guardBadQ: guardBadQ.ok,
+      reportId: MOONDROP_GEN1_REPORT_ID,
+      payloadLen: MOONDROP_GEN1_PAYLOAD_LEN,
+      commitCount: pktsCommit.length,
+      ramCount: pktsRam.length,
+      allLengths61: pktsCommit.every((p) => p.byteLength === 61),
+      selectHeader: Array.from(pktsCommit[0].slice(0, 9)),
+      commitCmd: commitFrame[3],
+      commitDword,
+      unityBq,
+      negGain24,
+      band3Gain,
+    }));
+    """)
+
+    assert res["hasFilter"] is True
+    assert res["entryId"] == "moondrop_freedsp_gen1"
+    assert res["entryArch"] == "moondrop_gen1_dsp"
+    assert res["isGen1"] is True
+    assert res["isLegacyMoondrop"] is False
+    assert res["isWalkplay"] is False
+    assert res["guardOk"] is True
+    assert res["guardBadQ"] is False
+    assert res["reportId"] == 0x01
+    assert res["payloadLen"] == 61
+    assert res["commitCount"] == 56  # 1 select + 9 metadata + 45 biquads + 1 commit
+    assert res["ramCount"] == 55
+    assert res["allLengths61"] is True
+    assert res["selectHeader"] == [0x00, 0x0D, 0x00, 0x5A, 0x00, 0x00, 0x23, 0x2D, 0xB3]
+    assert res["commitCmd"] == 0xDC
+    assert res["commitDword"] == 0xFF
+    assert res["unityBq"] == [4194304, 0, 0, 0, 0]
+    assert res["negGain24"] == 0xFFFFFD
+    assert res["band3Gain"] == 0
+
+    # Verify Python ktmicro_hid excludes 0x35D8 from KTMicro KT02H20 writes
+    from dac_peq.ktmicro_hid import is_ktmicro_candidate
+    assert is_ktmicro_candidate({"vendor_id": 0x35D8, "product_id": 0x1496, "product_string": "FreeDSP"}) is False
+
 
 
 

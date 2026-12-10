@@ -25,6 +25,8 @@ pub struct DeviceEntry {
     pub architecture: String,
     #[serde(default)]
     pub quirks: Vec<String>,
+    #[serde(default)]
+    pub hardware_bands: Option<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

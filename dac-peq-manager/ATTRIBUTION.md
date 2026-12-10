@@ -48,6 +48,14 @@
 
 ---
 
+### [`EffectiveEquivalent/FreeDSP-Studio`](https://github.com/EffectiveEquivalent/FreeDSP-Studio)
+* **Author:** [@EffectiveEquivalent](https://github.com/EffectiveEquivalent)
+* **License:** MIT License
+* **Contribution & Reference:**
+  * Documented the **Moondrop Gen 1 (`0x35D8`)** wire protocol for FreeDSP (`0x1496`), MAY (`0x1497`), and DUSK-SP (`0x1499`): 62-byte Report ID `0x01` frames, 5-rate Q2.22 (`2^22`) RBJ biquad encoding, preamp numerator baking, and HID Control Pipe (`SET_REPORT`/`GET_REPORT`) transport semantics.
+
+---
+
 ### [Captain Ødegard (Head-Fi)](https://www.head-fi.org/members/captain-%C3%98degard.50466/)
 * **Contribution & Technical Code Audit:**
   * Identified the 0.0 dB preamp write omission bug where setting gain to zero skipped register `0x66` writes, leaving prior digital attenuation active in the DAC.

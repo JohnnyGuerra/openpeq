@@ -5,7 +5,8 @@
 import { entryFor } from "./safety_guard.js";
 
 export const KTMICRO_FILTERS = [
-  { vendorId: 0x31b2 }, // KTMicro / Kiwi Ears Allegro Mini / Moondrop FreeDSP
+  { vendorId: 0x31b2 }, // KTMicro / Kiwi Ears Allegro Mini / Moondrop FreeDSP (0x31B2)
+  { vendorId: 0x35d8 }, // Moondrop Gen 1 DSP cables (FreeDSP 0x1496, MAY 0x1497, DUSK-SP 0x1499)
   { vendorId: 0x2972 }, // FiiO JA11
   { vendorId: 0x3302 }, // KTMicro / Kiwi Ears OEM Type-C DACs / WalkPlay
   { vendorId: 0x0bda, productId: 0x0023 }, // WalkPlay OEM
@@ -17,6 +18,11 @@ export const KTMICRO_FILTERS = [
 export function isMoondropFreeDsp(dev) {
   const entry = entryFor(dev);
   return Boolean(entry) && entry.architecture === "moondrop_dsp";
+}
+
+export function isMoondropGen1Dsp(dev) {
+  const entry = entryFor(dev);
+  return Boolean(entry) && entry.architecture === "moondrop_gen1_dsp";
 }
 
 export function isWalkplayDsp(dev) {
@@ -68,8 +74,8 @@ export function selectBestHidDevice(devices) {
       const isVendorPage = (c.usagePage || 0) >= 0xff00;
       const hasOutputReports = Array.isArray(c.outputReports) && c.outputReports.length > 0;
       const hasFeatureReports = Array.isArray(c.featureReports) && c.featureReports.length > 0;
-      const has4bOut = (c.outputReports || []).some((r) => r.reportId === 0x4b || r.reportId === 0x00);
-      const has4bFeat = (c.featureReports || []).some((r) => r.reportId === 0x4b || r.reportId === 0x00);
+      const has4bOut = (c.outputReports || []).some((r) => r.reportId === 0x4b || r.reportId === 0x00 || r.reportId === 0x01);
+      const has4bFeat = (c.featureReports || []).some((r) => r.reportId === 0x4b || r.reportId === 0x00 || r.reportId === 0x01);
       return has4bOut || has4bFeat || isVendorPage || hasOutputReports || hasFeatureReports;
     });
   });
@@ -298,6 +304,166 @@ export function encodeMoondropReport(bands, preampDb, commitFlash = false) {
   }
 
   return payload;
+}
+
+// ── Moondrop Gen 1 (0x35D8: FreeDSP 1st Gen 0x1496 / MAY / DUSK-SP) Codec ─────
+// Protocol reference: EffectiveEquivalent/FreeDSP-Studio (MIT) & Chronosauros/contour.
+// Wire format: Report ID 0x01 + 61-byte payload (62 bytes total).
+// Header after Report ID: [0x00, 0x0d, 0x00, cmd, flag, 0x00, 0x23, 0x2d, 0xb3]
+// followed by little-endian signed int32 dwords starting at payload offset 9.
+export const MOONDROP_GEN1_REPORT_ID = 0x01;
+export const MOONDROP_GEN1_PAYLOAD_LEN = 61;
+const MOONDROP_GEN1_BQ_SCALE = 4194304.0; // 2^22 (Q2.22)
+const MOONDROP_GEN1_SAMPLE_RATES = [
+  [4, 44100.0],
+  [5, 48000.0],
+  [6, 96000.0],
+  [7, 192000.0],
+  [8, 384000.0],
+];
+
+export function buildMoondropGen1Frame(cmd, flag, dwords = []) {
+  const payload = new Uint8Array(MOONDROP_GEN1_PAYLOAD_LEN);
+  payload[0] = 0x00;
+  payload[1] = 0x0d;
+  payload[2] = 0x00;
+  payload[3] = cmd & 0xff;
+  payload[4] = flag & 0xff;
+  payload[5] = 0x00;
+  payload[6] = 0x23;
+  payload[7] = 0x2d;
+  payload[8] = 0xb3;
+
+  const view = new DataView(payload.buffer);
+  let offset = 9;
+  for (const d of dwords) {
+    if (offset + 4 > MOONDROP_GEN1_PAYLOAD_LEN) break;
+    view.setInt32(offset, Math.trunc(d), true);
+    offset += 4;
+  }
+  return payload;
+}
+
+export function encodeMoondropGen1Gain24(gainDb) {
+  const g = Math.round(Number(gainDb ?? 0.0));
+  return g < 0 ? 0x1000000 + g : g;
+}
+
+export function computeMoondropGen1Biquad(type, freq, gain, q, fs) {
+  const safeFreq = Math.max(10.0, Math.min(fs * 0.49, Number(freq ?? 1000.0)));
+  const safeGain = Number(gain ?? 0.0);
+  const safeQ = Math.max(0.2, Math.min(10.0, Number(q ?? 1.0)));
+
+  if (Math.abs(safeGain) < 1e-6) {
+    return [Math.round(MOONDROP_GEN1_BQ_SCALE), 0, 0, 0, 0];
+  }
+
+  const t = String(type || "PK").toUpperCase();
+  const A = Math.pow(10.0, safeGain / 40.0);
+  const w0 = (2.0 * Math.PI * safeFreq) / fs;
+  const cw = Math.cos(w0);
+  const sw = Math.sin(w0);
+  const alpha = sw / (2.0 * safeQ);
+
+  let b0, b1, b2, a0, a1, a2;
+  if (t === "LSQ" || t === "LOW_SHELF" || t === "LOWSHELF" || t === "HSQ" || t === "HIGH_SHELF" || t === "HIGHSHELF") {
+    const inner = Math.max(0.0, (A + 1.0 / A) * (1.0 / safeQ - 1.0) + 2.0);
+    const sa = (sw / 2.0) * Math.sqrt(inner);
+    const tsa = 2.0 * Math.sqrt(A) * sa;
+    if (t === "LSQ" || t === "LOW_SHELF" || t === "LOWSHELF") {
+      b0 = A * (A + 1.0 - (A - 1.0) * cw + tsa);
+      b1 = 2.0 * A * (A - 1.0 - (A + 1.0) * cw);
+      b2 = A * (A + 1.0 - (A - 1.0) * cw - tsa);
+      a0 = A + 1.0 + (A - 1.0) * cw + tsa;
+      a1 = -2.0 * (A - 1.0 + (A + 1.0) * cw);
+      a2 = A + 1.0 + (A - 1.0) * cw - tsa;
+    } else {
+      b0 = A * (A + 1.0 + (A - 1.0) * cw + tsa);
+      b1 = -2.0 * A * (A - 1.0 + (A + 1.0) * cw);
+      b2 = A * (A + 1.0 + (A - 1.0) * cw - tsa);
+      a0 = A + 1.0 - (A - 1.0) * cw + tsa;
+      a1 = 2.0 * (A - 1.0 - (A + 1.0) * cw);
+      a2 = A + 1.0 - (A - 1.0) * cw - tsa;
+    }
+  } else {
+    b0 = 1.0 + alpha * A;
+    b1 = -2.0 * cw;
+    b2 = 1.0 - alpha * A;
+    a0 = 1.0 + alpha / A;
+    a1 = -2.0 * cw;
+    a2 = 1.0 - alpha / A;
+  }
+
+  return [b0, b1, b2, -a1, -a2].map((x) => Math.round((x / a0) * MOONDROP_GEN1_BQ_SCALE));
+}
+
+export function encodeMoondropGen1Packets(bands, preampDb = 0.0, commitFlash = true) {
+  const typeMap = { PK: 0, PEAK: 0, PEAKING: 0, LSQ: 1, LOW_SHELF: 1, LOWSHELF: 1, HSQ: 2, HIGH_SHELF: 2, HIGHSHELF: 2 };
+  const normBands = [];
+  for (let i = 0; i < 9; i++) {
+    const raw = (bands && bands[i]) || { type: "PK", freq: 1000, gain: 0, q: 1.0, enabled: true };
+    const effGain = raw.enabled === false ? 0.0 : Number(raw.gain ?? 0.0);
+    normBands.push({
+      type: String(raw.type || "PK").toUpperCase(),
+      freq: Number(raw.freq ?? 1000.0),
+      gain: Number.isFinite(effGain) ? effGain : 0.0,
+      q: Number(raw.q ?? 1.0),
+    });
+  }
+
+  const safePreamp = Number.isFinite(Number(preampDb)) ? Number(preampDb) : 0.0;
+  const k = Math.pow(10.0, safePreamp / 20.0);
+  let preampBand = -1;
+  if (Math.abs(safePreamp) > 1e-6) {
+    for (let i = 8; i >= 0; i--) {
+      if (Math.abs(normBands[i].gain) > 1e-6) {
+        preampBand = i;
+        break;
+      }
+    }
+    if (preampBand < 0) preampBand = 8;
+  }
+
+  const packets = [];
+  // 1. Select Custom EQ bank (index 0)
+  packets.push(buildMoondropGen1Frame(0x5a, 0x00, [0x5a, 0]));
+
+  // 2. Band metadata (9 bands, 1-indexed)
+  for (let i = 0; i < 9; i++) {
+    const b = normBands[i];
+    const tcode = typeMap[b.type] ?? 0;
+    packets.push(
+      buildMoondropGen1Frame(0xdc, 0x00, [
+        0,
+        i + 1,
+        Math.round(b.freq),
+        Math.round(b.q * 256.0),
+        tcode,
+        encodeMoondropGen1Gain24(b.gain),
+      ])
+    );
+  }
+
+  // 3. Biquad coefficients for all 5 sample rates (9 * 5 = 45 frames)
+  for (let i = 0; i < 9; i++) {
+    const b = normBands[i];
+    for (const [srCode, fs] of MOONDROP_GEN1_SAMPLE_RATES) {
+      const cf = computeMoondropGen1Biquad(b.type, b.freq, b.gain, b.q, fs);
+      if (i === preampBand) {
+        cf[0] = Math.round(cf[0] * k);
+        cf[1] = Math.round(cf[1] * k);
+        cf[2] = Math.round(cf[2] * k);
+      }
+      packets.push(buildMoondropGen1Frame(0xdc, 0x00, [srCode, i + 1, 3, cf[0], cf[1], cf[2], cf[3], cf[4]]));
+    }
+  }
+
+  // 4. Optional NVRAM commit (stores Custom bank to flash & restarts cable)
+  if (commitFlash) {
+    packets.push(buildMoondropGen1Frame(0xdc, 0x00, [0xff]));
+  }
+
+  return packets;
 }
 
 // ── Event-Driven Post-Commit USB Re-Enumeration Watcher ───────────────────────

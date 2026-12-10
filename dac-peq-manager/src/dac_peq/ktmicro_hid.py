@@ -180,8 +180,10 @@ def is_ktmicro_candidate(dev_info: Dict[str, Any]) -> bool:
     if vid == CONEXANT_VID or (vid == 0x3302 and pid == 0x3365) or "cx31993" in prod or "cx31993" in mfg:
         return False
 
-    # 2. Exclude Moondrop FreeDSP (0x31B2:0x0112)
+    # 2. Exclude Moondrop FreeDSP (0x31B2:0x0112) and Moondrop Gen 1 (0x35D8)
     if vid == 0x31B2 and pid == MOONDROP_FREEDSP_PID:
+        return False
+    if vid == 0x35D8:
         return False
 
     # 3. Exclude known WalkPlay PIDs under 0x3302
@@ -241,6 +243,8 @@ def scan_devices() -> List[DiscoveredDevice]:
             status = f"Hardware Flashable (KTMicro KT02H20 HID - FW v{quirks['firmware_version']})"
         elif vid == 0x31B2 and pid == MOONDROP_FREEDSP_PID:
             status = "Hardware Flashable (Moondrop FreeDSP Custom HID)"
+        elif vid == 0x35D8:
+            status = "Hardware Flashable (Moondrop Gen 1 DSP - Report ID 0x01 Control Pipe)"
         elif vid == 0x3302 and pid in WALKPLAY_PIDS:
             status = "Hardware Flashable (WalkPlay Scheme 11/15/16 HID)"
         else:

@@ -23,6 +23,7 @@ def test_ktmicro_candidate_detector():
     """Verify detection of known KTMicro / WalkPlay hardware."""
     assert is_ktmicro_candidate({"vendor_id": 0x31B2, "product_id": 0x0111})
     assert is_ktmicro_candidate({"vendor_id": 0x2972, "product_id": 0x0102})
+    assert is_ktmicro_candidate({"vendor_id": 0x3302, "product_id": 0x20E3, "product_string": "AD1"})
     assert is_ktmicro_candidate({"vendor_id": 0x1234, "product_string": "Kiwi Ears Allegro Mini"})
     assert is_ktmicro_candidate({"vendor_id": 0x1234, "product_string": "BASN BmasterX 6 DSP"})
     assert not is_ktmicro_candidate({"vendor_id": 0x0572, "product_string": "CX31993"})
@@ -185,5 +186,24 @@ def test_multi_slot_selection():
         for slot in (1, 2, 3, 4):
             dev.apply_preset({"name": f"slot_{slot}", "slot_id": slot, "preamp": 0.0, "bands": bands})
             assert dev.read_current_peq()["slot_id"] == slot
+
+
+def test_kiwi_ears_ad1_no_pregain_and_filter_guard():
+    """Verify Kiwi Ears AD1 (0x3302:0x20E3) routes to KTMicro and skips 0x66 / 0x11."""
+    from dac_peq.transport import get_dsp_device
+
+    dev = get_dsp_device(vendor_id=0x3302, product_id=0x20E3, use_mock=True)
+    assert isinstance(dev, KTMicroDSPDevice)
+    assert dev.is_allegro_mini_or_no_pregain() is True
+    assert dev.supports_dac_filter() is False
+
+    bands = [{"index": i + 1, "type": "PK", "freq": 1000.0, "gain": 1.0, "q": 1.0} for i in range(5)]
+    with dev:
+        dev.apply_preset({"name": "ad1_guard_test", "preamp": -3.0, "bands": bands}, commit_flash=False)
+        assert dev._dev.ram_registers[0x66][6] == 0
+        state = dev.read_current_peq()
+        assert state["preamp"] == 0.0
+        with pytest.raises(ValueError, match="Register 0x11"):
+            dev.set_dac_filter("FAST-LL")
 
 

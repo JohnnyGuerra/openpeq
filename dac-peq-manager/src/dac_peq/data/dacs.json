@@ -157,6 +157,31 @@
     },
     {
       "architecture": "ktmicro_dsp",
+      "brand": "Kiwi Ears",
+      "chipset": "KTMicro KT02H20",
+      "dac_type": "hardware_dsp",
+      "flashable": true,
+      "id": "kiwi_ears_ad1",
+      "name": "Kiwi Ears AD1",
+      "output_power": "30mW @ 32\u03a9",
+      "outputs": [
+        "3.5mm SE (TRRS CTIA)"
+      ],
+      "pid": 8419,
+      "pid_hex": "0x20E3",
+      "quirks": [
+        "disconnectOnSave",
+        "noPregain",
+        "compensate2x"
+      ],
+      "recommendation": "Ultra-portable 3.5mm TRRS DAC with CTIA mic/remote support and 5-band KTMicro KT02H20 hardware PEQ. Direct hardware flash via dac-peq-manager CLI or WebHID.",
+      "resolution": "32-bit / 384 kHz",
+      "trrs_mic": true,
+      "vid": 13058,
+      "vid_hex": "0x3302"
+    },
+    {
+      "architecture": "ktmicro_dsp",
       "brand": "Kiwi Ears / OEM",
       "chipset": "KTMicro KT_0211L",
       "dac_type": "hardware_dsp",
@@ -398,6 +423,33 @@
       "trrs_mic": true,
       "vid": 12722,
       "vid_hex": "0x31B2"
+    },
+    {
+      "architecture": "moondrop_gen1_dsp",
+      "brand": "Moondrop",
+      "chipset": "Moondrop Gen 1 DSP (9-Band Q2.22)",
+      "dac_type": "hardware_dsp",
+      "flashable": true,
+      "hardware_bands": 9,
+      "id": "moondrop_freedsp_gen1",
+      "name": "Moondrop FreeDSP (1st Gen)",
+      "output_power": "30mW @ 32\u03a9",
+      "outputs": [
+        "0.78mm 2-Pin Cable"
+      ],
+      "pid": 5270,
+      "pid_hex": "0x1496",
+      "quirks": [
+        "disconnectOnSave",
+        "moondrop_gen1_control_pipe",
+        "9_bands",
+        "preamp_baked_biquad"
+      ],
+      "recommendation": "Moondrop FreeDSP (1st Gen) USB-C DSP cable (9-band hardware PEQ, Q2.22 biquads across 5 sample rates, Report ID 0x01). WebHID supports write/flash; bidirectional readback requires HID Control Pipe GET_REPORT(Input).",
+      "resolution": "32-bit / 384 kHz",
+      "trrs_mic": true,
+      "vid": 13784,
+      "vid_hex": "0x35D8"
     },
     {
       "architecture": "ktmicro_dsp",
@@ -1090,6 +1142,13 @@
       "gain_min_db": -12.0,
       "q_max": 10.0,
       "q_min": 0.1
+    },
+    "moondrop_gen1_dsp": {
+      "freq_max_hz": 20000.0,
+      "gain_max_db": 12.0,
+      "gain_min_db": -12.0,
+      "q_max": 10.0,
+      "q_min": 0.2
     },
     "qudelix_dsp": {
       "freq_max_hz": 20000.0,

@@ -35,12 +35,15 @@ import {
 import {
   KTMICRO_FILTERS,
   isMoondropFreeDsp,
+  isMoondropGen1Dsp,
   isWalkplayDsp,
   getFlashStats,
   recordFlashCommit,
   detectFirmwareQuirks,
   encodeKtMicroBandPackets,
   encodeMoondropReport,
+  MOONDROP_GEN1_REPORT_ID,
+  encodeMoondropGen1Packets,
   encodeWalkplayFilterPacket,
   encodeWalkplayGlobalGain,
   getWalkplayTempWritePacket,
@@ -354,13 +357,16 @@ function updateEqCapsBadge(dev = null) {
   const isJa11 = Boolean(activeEntry && (activeEntry.quirks || []).includes("fiio_dac_filter"));
   const isKiwiMini = Boolean(activeEntry && (activeEntry.quirks || []).includes("noPregain")) && activeHardwareBands === 5;
   const isWalkplay = activeHardwareBands === 8 || activeHardwareBands === 10 || (activeDev && isWalkplayDsp(activeDev));
-  const isMoondrop = activeHardwareBands === 9 || (activeDev && isMoondropFreeDsp(activeDev));
+  const isMoondropGen1 = Boolean(activeDev && isMoondropGen1Dsp(activeDev));
+  const isMoondrop = !isMoondropGen1 && (activeHardwareBands === 9 || (activeDev && isMoondropFreeDsp(activeDev)));
 
   if (badge) {
     if (isWalkplay) {
       badge.textContent = isNoHighShelfDevice(activeDev, connectedDeviceProfile)
         ? `${activeHardwareBands} Bands (WalkPlay Scheme 11) | LSQ + PK | Preamp Supported`
         : `${activeHardwareBands} Bands (WalkPlay) | Step 0.1 dB | Preamp Supported`;
+    } else if (isMoondropGen1) {
+      badge.textContent = `9 Bands (Moondrop Gen 1 DSP) | Q2.22 | Baked Preamp`;
     } else if (isMoondrop) {
       badge.textContent = `9 Bands (Moondrop DSP) | Step 0.1 dB | Preamp Supported`;
     } else if (isJa11) {
@@ -394,7 +400,10 @@ function updateEqCapsBadge(dev = null) {
   if (lblPreampGuard) {
     if (isKiwiMini && !isDemoMode) {
       lblPreampGuard.style.display = "inline-flex";
-      lblPreampGuard.textContent = "Unity on 0x31B2 (Host Only)";
+      const vidHex = activeDev
+        ? "0x" + (activeDev.vendorId || 0).toString(16).toUpperCase().padStart(4, "0")
+        : "0x31B2";
+      lblPreampGuard.textContent = `Unity on ${vidHex} (Host Only)`;
       lblPreampGuard.className = "guard-pill guarded";
     } else {
       lblPreampGuard.style.display = "none";
@@ -1007,7 +1016,15 @@ export async function initializeDevice(dev, isSilent = false) {
     const dacDisplayName = dacMatch ? `${dacMatch.name} (${dacMatch.chipset})` : `${prodName} (${vidHex}:${pidHex})`;
     connectedDeviceProfile = dacMatch
       ? { ...dacMatch, arch: dacMatch.architecture || "ktmicro" }
-      : { arch: isWalkplayDsp(dev) ? "walkplay" : (isMoondropFreeDsp(dev) ? "moondrop" : "ktmicro") };
+      : {
+          arch: isWalkplayDsp(dev)
+            ? "walkplay"
+            : isMoondropGen1Dsp(dev)
+            ? "moondrop_gen1_dsp"
+            : isMoondropFreeDsp(dev)
+            ? "moondrop"
+            : "ktmicro",
+        };
 
     updateFlashCounterBadge(dev);
 
@@ -1015,7 +1032,12 @@ export async function initializeDevice(dev, isSilent = false) {
     if (isWalkplayDsp(dev) || (dacMatch && dacMatch.architecture === "walkplay_dsp")) {
       const hwBands = (dacMatch && dacMatch.hardware_bands) ? dacMatch.hardware_bands : 8;
       setHardwareBandArchitecture(hwBands);
-    } else if (isMoondropFreeDsp(dev) || (dacMatch && dacMatch.architecture === "moondrop_dsp")) {
+    } else if (
+      isMoondropGen1Dsp(dev) ||
+      (dacMatch && dacMatch.architecture === "moondrop_gen1_dsp") ||
+      isMoondropFreeDsp(dev) ||
+      (dacMatch && dacMatch.architecture === "moondrop_dsp")
+    ) {
       setHardwareBandArchitecture(9);
     } else if (activeHardwareBands !== 5) {
       setHardwareBandArchitecture(5);
@@ -1031,8 +1053,7 @@ export async function initializeDevice(dev, isSilent = false) {
     const isFixedMask = Boolean(
       (dacMatch && BLOCKED_ARCHITECTURES.has(dacMatch.architecture)) ||
       (dacMatch && dacMatch.dac_type === "fixed_mask_rom") ||
-      prodName.toLowerCase().includes("cx31993") ||
-      prodName.toLowerCase().includes("conexant")
+      (!dacMatch && (prodName.toLowerCase().includes("cx31993") || prodName.toLowerCase().includes("conexant")))
     );
     if (isFixedMask) {
       isConexantBlocked = true;
@@ -1312,7 +1333,45 @@ async function applyToDevice(commitFlash = false) {
         return;
       }
 
-      // Branch 2: Moondrop FreeDSP 9-Band Protocol
+      // Branch 2a: Moondrop Gen 1 (0x35D8: FreeDSP 1st Gen / MAY / DUSK-SP) 9-Band Q2.22 Protocol
+      if (isMoondropGen1Dsp(connectedHidDevice)) {
+        const packets = encodeMoondropGen1Packets(currentPreset.bands, currentPreset.preamp, commitFlash);
+        if (commitFlash) {
+          isRebootingPostCommit = true;
+        }
+        try {
+          for (let i = 0; i < packets.length; i++) {
+            if (isDemoMode) {
+              console.log(`[Demo Mode Moondrop Gen 1 Tx ${i + 1}/${packets.length}]`, packets[i]);
+            } else {
+              await sendSafeHidReport(connectedHidDevice, MOONDROP_GEN1_REPORT_ID, packets[i]);
+              await new Promise((r) => setTimeout(r, 8));
+            }
+          }
+        } catch (gen1Err) {
+          // The final 0xFF commit frame restarts the cable on USB; a disconnect on that frame is expected.
+          if (!commitFlash) throw gen1Err;
+          console.warn("Moondrop Gen 1 post-commit USB reboot:", gen1Err);
+        }
+
+        if (commitFlash) {
+          const stats = recordFlashCommit(connectedHidDevice);
+          updateFlashCounterBadge(connectedHidDevice);
+          showToast(`9-Band PEQ saved to Moondrop Gen 1 NVRAM (Commit #${stats.total})! Awaiting USB re-enumeration...`);
+          const reenumerated = await waitForUsbReenumeration(navigator.hid, KTMICRO_FILTERS, 4000, 200);
+          isRebootingPostCommit = false;
+          if (reenumerated) {
+            await initializeDevice(reenumerated, true);
+            showToast("Moondrop Gen 1 USB re-enumeration verified (Custom EQ saved to flash)!");
+          }
+          triggerDelightPrompt();
+        } else {
+          showToast("9-Band PEQ written to Moondrop Gen 1 live DSP RAM!");
+        }
+        return;
+      }
+
+      // Branch 2: Moondrop FreeDSP 9-Band Protocol (0x31B2:0x0112)
       if (activeHardwareBands === 9 || isMoondropFreeDsp(connectedHidDevice)) {
         const payload = encodeMoondropReport(currentPreset.bands, currentPreset.preamp, commitFlash);
         if (isDemoMode) {
@@ -1431,10 +1490,19 @@ async function readFromDevice(silent = false) {
 
   try {
     if (!silent) showToast("Reading registers from hardware DSP...");
-    const isMoondrop = activeHardwareBands === 9 || isMoondropFreeDsp(connectedHidDevice);
+    const isMoondropGen1 = isMoondropGen1Dsp(connectedHidDevice);
+    const isMoondrop = !isMoondropGen1 && (activeHardwareBands === 9 || isMoondropFreeDsp(connectedHidDevice));
     const isWalkplay = activeHardwareBands === 8 || activeHardwareBands === 10 || isWalkplayDsp(connectedHidDevice);
 
-    if (isWalkplay) {
+    if (isMoondropGen1) {
+      if (!silent) {
+        showToast(
+          "Moondrop FreeDSP (1st Gen) readback uses USB Control Pipe GET_REPORT(Input), which browser WebHID does not expose. Write/Flash works in Chrome; use native HID tools for readback.",
+          "info"
+        );
+      }
+      return;
+    } else if (isWalkplay) {
       const res = await readWalkplayPeq(connectedHidDevice, activeHardwareBands);
       if (res && res.bands && res.bands.length > 0) {
         currentPreset.preamp = Number.isFinite(res.preamp) ? res.preamp : 0.0;
@@ -1461,14 +1529,19 @@ async function readFromDevice(silent = false) {
       }
     } else {
       const quirks = detectFirmwareQuirks(connectedHidDevice);
-      const res = await readKtMicroPeq(connectedHidDevice, quirks.requiresCompensate2X);
+      const chk2x = document.getElementById("chkCompensate2X");
+      const use2x = chk2x ? chk2x.checked : quirks.requiresCompensate2X;
+      const res = await readKtMicroPeq(connectedHidDevice, use2x);
       if (res && res.bands && res.bands.length > 0) {
         currentPreset.preamp = res.preamp;
         currentPreset.bands = res.bands;
         activeHardwareBands = 5;
-        if (res.slotId) {
-          const selSlot = document.getElementById("selHardwareSlot");
-          if (selSlot) selSlot.value = String(res.slotId);
+        const selSlot = document.getElementById("selHardwareSlot");
+        const eqInactive = Boolean(res.slotId !== undefined && (res.slotId & 1) === 0);
+        if (res.slotId && !eqInactive && selSlot) {
+          selSlot.value = String(res.slotId);
+        } else if (selSlot) {
+          selSlot.value = "3";
         }
         if (res.dacFilter) {
           const selDac = document.getElementById("selDacFilter");
@@ -1480,7 +1553,10 @@ async function readFromDevice(silent = false) {
         buildControlsUI();
         renderCurve();
         if (!silent) {
-          showToast(`Successfully read 5 bands from Slot ${res.slotId || 3} (Preamp: ${res.preamp > 0 ? "+" : ""}${res.preamp.toFixed(1)} dB)!`);
+          const slotNote = eqInactive
+            ? `Slot ${res.slotId} (EQ inactive) — Apply uses Slot 3`
+            : `Slot ${res.slotId || 3}`;
+          showToast(`Successfully read 5 bands from ${slotNote} (Preamp: ${res.preamp > 0 ? "+" : ""}${res.preamp.toFixed(1)} dB)!`);
         }
       }
     }
@@ -1623,7 +1699,7 @@ export async function clearDeviceFlash() {
   // Check connected device architecture before sending sendKtMicroClearFlash
   const isNonKtmicro = connectedDeviceProfile && connectedDeviceProfile.arch &&
     connectedDeviceProfile.arch !== "ktmicro" && connectedDeviceProfile.arch !== "ktmicro_dsp";
-  const isMoondrop = connectedHidDevice && isMoondropFreeDsp(connectedHidDevice);
+  const isMoondrop = connectedHidDevice && (isMoondropFreeDsp(connectedHidDevice) || isMoondropGen1Dsp(connectedHidDevice));
   const isWalkplay = connectedHidDevice && isWalkplayDsp(connectedHidDevice);
 
   if (isNonKtmicro || isMoondrop || isWalkplay) {
@@ -2179,6 +2255,20 @@ const DEFAULT_DACS = [
     recommendation: "Direct hardware flash via WebHID. Settings persist across reboots and mobile devices.",
   },
   {
+    id: "kiwi_ears_ad1",
+    name: "Kiwi Ears AD1",
+    brand: "Kiwi Ears",
+    chipset: "KTMicro KT02H20",
+    architecture: "ktmicro_dsp",
+    dac_type: "hardware_dsp",
+    flashable: true,
+    vid: 13058, pid: 8419,
+    quirks: ["disconnectOnSave", "noPregain", "compensate2x"],
+    resolution: "32-bit / 384 kHz",
+    output_power: "30mW @ 32Ω",
+    recommendation: "Ultra-portable 3.5mm TRRS DAC with CTIA mic/remote support and 5-band KTMicro KT02H20 hardware PEQ. Direct hardware flash via WebHID.",
+  },
+  {
     id: "bmasterx6_plug",
     name: "BASN BmasterX 6 Modular Type-C DSP Plug",
     brand: "BASN",
@@ -2216,6 +2306,21 @@ const DEFAULT_DACS = [
     resolution: "24-bit / 96 kHz",
     output_power: "30mW @ 32Ω",
     recommendation: "Direct 9-Band hardware flash via WebHID.",
+  },
+  {
+    id: "moondrop_freedsp_gen1",
+    name: "Moondrop FreeDSP (1st Gen)",
+    brand: "Moondrop",
+    chipset: "Moondrop Gen 1 DSP (9-Band Q2.22)",
+    architecture: "moondrop_gen1_dsp",
+    dac_type: "hardware_dsp",
+    flashable: true,
+    hardware_bands: 9,
+    vid: 13784, pid: 5270,
+    quirks: ["disconnectOnSave", "moondrop_gen1_control_pipe", "9_bands", "preamp_baked_biquad"],
+    resolution: "32-bit / 384 kHz",
+    output_power: "30mW @ 32Ω",
+    recommendation: "Moondrop FreeDSP (1st Gen) 9-band Q2.22 hardware PEQ over Report ID 0x01. WebHID supports write/flash.",
   },
   {
     id: "jcally_jm12",
@@ -2314,6 +2419,9 @@ async function loadDacDatabase() {
     guardTable = setTable(await loadTable("dacs.json"));
     dacCatalog = guardTable.devices;
     renderDacDirectory();
+    if (connectedHidDevice) {
+      await initializeDevice(connectedHidDevice, true);
+    }
   } catch (err) {
     // Fail closed: the embedded catalog is enough to show the directory, but writes
     // are refused until the guard can read the table.
@@ -2756,6 +2864,18 @@ window.addEventListener("DOMContentLoaded", () => {
   document.getElementById("btnRestoreStock")?.addEventListener("click", restoreStockBackup);
   document.getElementById("btnClearFlash")?.addEventListener("click", clearDeviceFlash);
   document.getElementById("btnFlash")?.addEventListener("click", () => applyToDevice(true));
+  document.getElementById("chkCompensate2X")?.addEventListener("change", () => {
+    if (
+      connectedHidDevice &&
+      !isDemoMode &&
+      !isConexantBlocked &&
+      !isWalkplayDsp(connectedHidDevice) &&
+      !isMoondropFreeDsp(connectedHidDevice) &&
+      !isMoondropGen1Dsp(connectedHidDevice)
+    ) {
+      applyToDevice(false);
+    }
+  });
 
   // Star Prompt Listeners
   document.getElementById("btnStarGithub")?.addEventListener("click", () => {
@@ -3203,7 +3323,7 @@ window.addEventListener("DOMContentLoaded", () => {
   });
 
   // DAC Hardware Database Directory
-  loadDacDatabase();
+  const dacDbReady = loadDacDatabase();
 
   const dacSearchInput = document.getElementById("dacSearchInput");
   if (dacSearchInput) {
@@ -3233,8 +3353,8 @@ window.addEventListener("DOMContentLoaded", () => {
   if (navigator.hid) {
     const shouldAuto = localStorage.getItem("dac_auto_reconnect") !== "false";
     if (shouldAuto) {
-      navigator.hid
-        .getDevices()
+      dacDbReady
+        .then(() => navigator.hid.getDevices())
         .then(async (paired) => {
           if (paired && paired.length > 0 && !connectedHidDevice) {
             const matchedList = paired.filter(
@@ -3243,7 +3363,12 @@ window.addEventListener("DOMContentLoaded", () => {
             const matched = selectBestHidDevice(matchedList);
             if (matched) {
               await initializeDevice(matched, true);
-              showToast(`Auto-reconnected to ${matched.productName || "USB DAC"}`);
+              const displayName =
+                connectedDeviceProfile?.name ||
+                findDacInDatabase(matched.vendorId, matched.productId, matched.productName)?.name ||
+                matched.productName ||
+                "USB DAC";
+              showToast(`Auto-reconnected to ${displayName}`);
             }
           }
         })

@@ -124,8 +124,9 @@ pub fn encode_biquad_band(
 
 /// Encode complete flash payload sequence for KTMicro KT02H20.
 /// Defence in depth (host-side only — the device accepts writes to these registers): for Kiwi Ears
-/// Allegro Mini (0x31B2:0x0111), registers 0x11 and 0x66 are strictly omitted to prevent iOS/YouTube
-/// Music volume control lockouts.
+/// Allegro Mini (`0x31B2:0x0111`) and any device recording `"noPregain"` in `dacs.json`
+/// (e.g. Kiwi Ears AD1 `0x3302:0x20E3`), registers 0x11 and 0x66 are strictly omitted to prevent
+/// iOS/YouTube Music volume control lockouts.
 pub fn encode_preset_payload(
     preset: &PeqPreset,
     vid: u16,
@@ -136,14 +137,19 @@ pub fn encode_preset_payload(
 ) -> Result<Vec<KtReport>> {
     safety::assert_safe_for_hardware_flash(vid, pid, None)?;
 
-    let is_allegro_mini = vid == 0x31B2;
+    let has_no_pregain = vid == 0x31B2
+        || safety::table()
+            .ok()
+            .and_then(|t| safety::match_device(t, vid, pid, None))
+            .map(|e| e.quirks.iter().any(|q| q == "noPregain"))
+            .unwrap_or(false);
     let mut reports = Vec::new();
 
-    // 1. Digital preamp (Register 0x66) - Omitted on Allegro Mini to prevent volume lockout
+    // 1. Digital preamp (Register 0x66) - Omitted on Allegro Mini / noPregain devices to prevent volume lockout
     // Note: Must always write on supported hardware even when preamp == 0.0 dB to clear
     // any prior digital attenuation (audit credit: Captain Ødegard, Head-Fi).
     // Preamp is clamped to [-24.0, +12.0] dB to prevent signed int8 overflow/acoustic safety hazard.
-    if !is_allegro_mini {
+    if !has_no_pregain {
         let clamped = if preset.preamp.is_nan() {
             0.0
         } else {

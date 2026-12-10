@@ -3,15 +3,15 @@
 # Only the logged-in user gets access (TAG+="uaccess"): a world-writable hidraw node would let any local
 # user flash the device, and the device itself cannot refuse a write.
 #
-# Installation:
-#   sudo cp udev/99-dac-peq.rules /etc/udev/rules.d/
+# Installation (numbered 70- so TAG+="uaccess" runs before systemd's 73-seat-late.rules):
+#   sudo cp udev/70-dac-peq.rules /etc/udev/rules.d/
 #   sudo udevadm control --reload-rules && sudo udevadm trigger
 
 # KTMicro / Kiwi Ears (Allegro Mini, Allegro Pro, S-Link) / Moondrop (FreeDSP, May) / BASN BmasterX (0x31B2)
 SUBSYSTEM=="usb", ATTRS{idVendor}=="31b2", TAG+="uaccess"
 KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="31b2", TAG+="uaccess"
 
-# WalkPlay / CrinEar (Protocol Micro, Protocol Max) / Tanchjim (SPACE Pro 0x4307, 0x431D, STARGATE II 0x4353) / TTGK (0x3302)
+# WalkPlay / CrinEar (Protocol Micro, Protocol Max) / Tanchjim (SPACE Pro 0x4307, 0x431D, STARGATE II 0x4353) / Kiwi Ears AD1 (0x20E3) / TTGK (0x3302)
 SUBSYSTEM=="usb", ATTRS{idVendor}=="3302", TAG+="uaccess"
 KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3302", TAG+="uaccess"
 
@@ -40,3 +40,7 @@ KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="262a", TAG+="uaccess"
 # KTMicro OEM (0x0661)
 SUBSYSTEM=="usb", ATTRS{idVendor}=="0661", TAG+="uaccess"
 KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0661", TAG+="uaccess"
+
+# Moondrop Gen 1 DSP cables (FreeDSP 0x1496, MAY 0x1497, DUSK-SP 0x1499) (0x35D8)
+SUBSYSTEM=="usb", ATTRS{idVendor}=="35d8", TAG+="uaccess"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="35d8", TAG+="uaccess"

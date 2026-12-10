@@ -155,13 +155,13 @@ On Linux distributions (Arch, Ubuntu, Debian, Fedora), access to raw USB HID nod
 
 ### Quick One-Liner Install
 ```bash
-sudo cp udev/99-dac-peq.rules /etc/udev/rules.d/
+sudo cp udev/70-dac-peq.rules /etc/udev/rules.d/
 sudo udevadm control --reload-rules && sudo udevadm trigger
 ```
 
 Or write the rule directly:
 ```bash
-sudo tee /etc/udev/rules.d/99-dac-peq.rules << 'EOF'
+sudo tee /etc/udev/rules.d/70-dac-peq.rules << 'EOF'
 SUBSYSTEM=="usb", ATTRS{idVendor}=="31b2", TAG+="uaccess"
 KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="31b2", MODE="0666", TAG+="uaccess"
 SUBSYSTEM=="usb", ATTRS{idVendor}=="3302", TAG+="uaccess"

@@ -278,6 +278,39 @@ struct SupportedDevice {
     arch: DeviceArch,
 }
 
+fn resolve_device_arch(
+    vid: u16,
+    pid: u16,
+    prod: Option<&str>,
+    release_number: u16,
+) -> Option<DeviceArch> {
+    let table = safety::table().ok()?;
+    let entry = safety::match_device(table, vid, pid, prod)?;
+    match entry.architecture.as_str() {
+        "moondrop_dsp" => Some(DeviceArch::Moondrop),
+        "walkplay_dsp" => {
+            let max_bands = entry.hardware_bands.unwrap_or_else(|| {
+                if vid == 0x3302 && matches!(pid, 0x4307 | 0x431D | 0x43CC) {
+                    10
+                } else {
+                    8
+                }
+            });
+            Some(DeviceArch::WalkPlay { max_bands })
+        }
+        "ktmicro_dsp" | "ktmicro_31b2_oem" => {
+            let is_ja11 = vid == 0x2972 && pid == 0x0102;
+            let clock_divisor_2x = if is_ja11 && release_number >= 0x0180 {
+                false
+            } else {
+                release_number <= 0x0100
+            };
+            Some(DeviceArch::KtMicro { clock_divisor_2x })
+        }
+        _ => None,
+    }
+}
+
 fn find_supported_device(
     api: &hidapi::HidApi,
     vid_filter: Option<u16>,
@@ -310,57 +343,13 @@ fn find_supported_device(
             continue;
         }
 
-        // Moondrop FreeDSP / May (0x31B2:0x0112, 9-band DSP)
-        if vid == 0x31B2 && pid == 0x0112 {
+        if let Some(arch) = resolve_device_arch(vid, pid, Some(&prod), dev.release_number()) {
             return Ok(Some(SupportedDevice {
                 path: dev.path().to_owned(),
                 vid,
                 pid,
                 prod,
-                arch: DeviceArch::Moondrop,
-            }));
-        }
-
-        // WalkPlay devices
-        let is_walkplay = (vid == 0x3302 && pid != 0x022A && pid != 0x3365)
-            || (vid == 0x0BDA && (pid == 0x0023 || pid == 0x5452));
-
-        if is_walkplay {
-            let max_bands = if vid == 0x3302 && (pid == 0x4307 || pid == 0x431D || pid == 0x43CC) {
-                10
-            } else {
-                8
-            };
-            return Ok(Some(SupportedDevice {
-                path: dev.path().to_owned(),
-                vid,
-                pid,
-                prod,
-                arch: DeviceArch::WalkPlay { max_bands },
-            }));
-        }
-
-        // KTMicro devices
-        let is_ktmicro = (vid == 0x31B2 && pid != 0x0112)
-            || (vid == 0x2972 && (pid == 0x0102 || pid == 0x0034))
-            || (vid == 0x1908 && pid == 0x2070)
-            || (vid == 0x3302 && pid == 0x022A)
-            || (vid_filter.is_some() && !is_walkplay);
-
-        if is_ktmicro {
-            let rel = dev.release_number();
-            let is_ja11 = vid == 0x2972 && pid == 0x0102;
-            let clock_divisor_2x = if is_ja11 && rel >= 0x0180 {
-                false
-            } else {
-                rel <= 0x0100
-            };
-            return Ok(Some(SupportedDevice {
-                path: dev.path().to_owned(),
-                vid,
-                pid,
-                prod,
-                arch: DeviceArch::KtMicro { clock_divisor_2x },
+                arch,
             }));
         }
     }
@@ -522,78 +511,81 @@ fn main() -> Result<()> {
                 let p_id = target_pid.unwrap_or(0x0111);
                 assert_safe_for_hardware_flash(v, p_id, None)?;
 
-                let is_moondrop = v == 0x31B2 && p_id == 0x0112;
-                let is_wp = (v == 0x3302 && p_id != 0x022A && p_id != 0x3365)
-                    || (v == 0x0BDA && (p_id == 0x0023 || p_id == 0x5452));
+                let arch = resolve_device_arch(v, p_id, None, 0x0100).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Device [{:04X}:{:04X}] has no hardware-flashable DSP protocol.",
+                        v,
+                        p_id
+                    )
+                })?;
 
-                if is_moondrop {
-                    if p.bands.len() != 9 {
-                        println!(
-                            "{} Preset has {} bands; adjusting to 9 hardware bands...",
-                            "[INFO]".bold().blue(),
-                            p.bands.len()
-                        );
-                        p.bands = decimate_bands(&p.bands, 9, true, 48000.0);
+                match arch {
+                    DeviceArch::Moondrop => {
+                        if p.bands.len() != 9 {
+                            println!(
+                                "{} Preset has {} bands; adjusting to 9 hardware bands...",
+                                "[INFO]".bold().blue(),
+                                p.bands.len()
+                            );
+                            p.bands = decimate_bands(&p.bands, 9, true, 48000.0);
+                        }
+                        println!("{}", format!("[APPLY] Loading preset '{}' into Moondrop FreeDSP live RAM...", p.name).bold().cyan());
+                        let report = encode_moondrop_report(&p.bands, p.preamp, false)?;
+                        println!("  Generated 64-byte Moondrop report: {:02X?}", &report[..]);
+                        println!("{} Simulated live DSP write (Dry-run mode active).", "[DRY-RUN OK]".bold().green());
+                        return Ok(());
                     }
-                    println!("{}", format!("[APPLY] Loading preset '{}' into Moondrop FreeDSP live RAM...", p.name).bold().cyan());
-                    let report = encode_moondrop_report(&p.bands, p.preamp, false)?;
-                    println!("  Generated 64-byte Moondrop report: {:02X?}", &report[..]);
-                    println!("{} Simulated live DSP write (Dry-run mode active).", "[DRY-RUN OK]".bold().green());
-                    return Ok(());
-                } else if is_wp {
-                    let max_bands = if v == 0x3302 && (p_id == 0x4307 || p_id == 0x431D || p_id == 0x43CC) {
-                        10
-                    } else {
-                        8
-                    };
-                    if p.bands.len() != max_bands {
-                        println!(
-                            "{} Preset has {} bands; adjusting to {} hardware bands...",
-                            "[INFO]".bold().blue(),
-                            p.bands.len(),
-                            max_bands
-                        );
-                        p.bands = decimate_bands(&p.bands, max_bands, true, 48000.0);
+                    DeviceArch::WalkPlay { max_bands } => {
+                        if p.bands.len() != max_bands {
+                            println!(
+                                "{} Preset has {} bands; adjusting to {} hardware bands...",
+                                "[INFO]".bold().blue(),
+                                p.bands.len(),
+                                max_bands
+                            );
+                            p.bands = decimate_bands(&p.bands, max_bands, true, 48000.0);
+                        }
+                        let (wp_slot, no_high_shelf) = walkplay_slot_and_shelf_rule(v, p_id, None);
+                        println!("{}", format!("[APPLY] Loading preset '{}' into WalkPlay DSP RAM (Slot {})...", p.name, wp_slot).bold().cyan());
+                        for (i, b) in p.bands.iter().enumerate() {
+                            let eff_gain = if b.enabled { b.gain } else { 0.0 };
+                            let tx_type = coerce_walkplay_filter_type(b.filter_type, no_high_shelf);
+                            let pkt = dac_peq_core::codec::walkplay::encode_walkplay_filter_packet(
+                                i as u8,
+                                b.freq,
+                                eff_gain,
+                                b.q,
+                                tx_type,
+                                wp_slot,
+                            )?;
+                            println!("    Band #{}: {:02X?}", i + 1, pkt);
+                        }
+                        let gain_pkt = encode_walkplay_global_gain(p.preamp);
+                        println!("    Global Gain: {:02X?}", gain_pkt);
+                        let temp_pkt = get_walkplay_temp_write_packet();
+                        println!("    Temp Write: {:02X?}", temp_pkt);
+                        println!("{} Simulated live DSP write (Dry-run mode active).", "[DRY-RUN OK]".bold().green());
+                        return Ok(());
                     }
-                    let (wp_slot, no_high_shelf) = walkplay_slot_and_shelf_rule(v, p_id, None);
-                    println!("{}", format!("[APPLY] Loading preset '{}' into WalkPlay DSP RAM (Slot {})...", p.name, wp_slot).bold().cyan());
-                    for (i, b) in p.bands.iter().enumerate() {
-                        let eff_gain = if b.enabled { b.gain } else { 0.0 };
-                        let tx_type = coerce_walkplay_filter_type(b.filter_type, no_high_shelf);
-                        let pkt = dac_peq_core::codec::walkplay::encode_walkplay_filter_packet(
-                            i as u8,
-                            b.freq,
-                            eff_gain,
-                            b.q,
-                            tx_type,
-                            wp_slot,
-                        )?;
-                        println!("    Band #{}: {:02X?}", i + 1, pkt);
+                    DeviceArch::KtMicro { clock_divisor_2x } => {
+                        if p.bands.len() > 5 {
+                            println!(
+                                "{} Preset has {} bands; decimating to 5 hardware bands...",
+                                "[INFO]".bold().blue(),
+                                p.bands.len()
+                            );
+                            p.bands = decimate_bands(&p.bands, 5, true, 48000.0);
+                        }
+                        println!("{}", format!("[APPLY] Loading preset '{}' into live DSP RAM (Slot {})...", p.name, slot).bold().cyan());
+                        let reports = encode_ram_preset_payload(&p, v, p_id, slot, clock_divisor_2x)?;
+                        println!("  Generated {} low-level RAM reports.", reports.len());
+                        for (i, r) in reports.iter().enumerate() {
+                            let b = r.as_bytes();
+                            println!("    Report #{}: {:02X?}", i + 1, b);
+                        }
+                        println!("{} Simulated live DSP write (Dry-run mode active).", "[DRY-RUN OK]".bold().green());
+                        return Ok(());
                     }
-                    let gain_pkt = encode_walkplay_global_gain(p.preamp);
-                    println!("    Global Gain: {:02X?}", gain_pkt);
-                    let temp_pkt = get_walkplay_temp_write_packet();
-                    println!("    Temp Write: {:02X?}", temp_pkt);
-                    println!("{} Simulated live DSP write (Dry-run mode active).", "[DRY-RUN OK]".bold().green());
-                    return Ok(());
-                } else {
-                    if p.bands.len() > 5 {
-                        println!(
-                            "{} Preset has {} bands; decimating to 5 hardware bands...",
-                            "[INFO]".bold().blue(),
-                            p.bands.len()
-                        );
-                        p.bands = decimate_bands(&p.bands, 5, true, 48000.0);
-                    }
-                    println!("{}", format!("[APPLY] Loading preset '{}' into live DSP RAM (Slot {})...", p.name, slot).bold().cyan());
-                    let reports = encode_ram_preset_payload(&p, v, p_id, slot, true)?;
-                    println!("  Generated {} low-level RAM reports.", reports.len());
-                    for (i, r) in reports.iter().enumerate() {
-                        let b = r.as_bytes();
-                        println!("    Report #{}: {:02X?}", i + 1, b);
-                    }
-                    println!("{} Simulated live DSP write (Dry-run mode active).", "[DRY-RUN OK]".bold().green());
-                    return Ok(());
                 }
             }
 
@@ -716,79 +708,82 @@ fn main() -> Result<()> {
                 let p_id = target_pid.unwrap_or(0x0111);
                 assert_safe_for_hardware_flash(v, p_id, None)?;
 
-                let is_moondrop = v == 0x31B2 && p_id == 0x0112;
-                let is_wp = (v == 0x3302 && p_id != 0x022A && p_id != 0x3365)
-                    || (v == 0x0BDA && (p_id == 0x0023 || p_id == 0x5452));
+                let arch = resolve_device_arch(v, p_id, None, 0x0100).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Device [{:04X}:{:04X}] has no hardware-flashable DSP protocol.",
+                        v,
+                        p_id
+                    )
+                })?;
 
-                if is_moondrop {
-                    if p.bands.len() != 9 {
-                        println!(
-                            "{} Preset has {} bands; adjusting to 9 hardware bands...",
-                            "[INFO]".bold().blue(),
-                            p.bands.len()
-                        );
-                        p.bands = decimate_bands(&p.bands, 9, true, 48000.0);
+                match arch {
+                    DeviceArch::Moondrop => {
+                        if p.bands.len() != 9 {
+                            println!(
+                                "{} Preset has {} bands; adjusting to 9 hardware bands...",
+                                "[INFO]".bold().blue(),
+                                p.bands.len()
+                            );
+                            p.bands = decimate_bands(&p.bands, 9, true, 48000.0);
+                        }
+                        println!("{}", format!("[FLASH] Saving preset '{}' to persistent Moondrop FreeDSP NVRAM...", p.name).bold().cyan());
+                        let report = encode_moondrop_report(&p.bands, p.preamp, true)?;
+                        println!("  Generated 64-byte Moondrop flash report (0x21 COMMIT): {:02X?}", &report[..]);
+                        println!("{} Verified safety guard & simulated hardware commit (Dry-run mode active).", "[DRY-RUN OK]".bold().green());
+                        return Ok(());
                     }
-                    println!("{}", format!("[FLASH] Saving preset '{}' to persistent Moondrop FreeDSP NVRAM...", p.name).bold().cyan());
-                    let report = encode_moondrop_report(&p.bands, p.preamp, true)?;
-                    println!("  Generated 64-byte Moondrop flash report (0x21 COMMIT): {:02X?}", &report[..]);
-                    println!("{} Verified safety guard & simulated hardware commit (Dry-run mode active).", "[DRY-RUN OK]".bold().green());
-                    return Ok(());
-                } else if is_wp {
-                    let max_bands = if v == 0x3302 && (p_id == 0x4307 || p_id == 0x431D || p_id == 0x43CC) {
-                        10
-                    } else {
-                        8
-                    };
-                    if p.bands.len() != max_bands {
-                        println!(
-                            "{} Preset has {} bands; adjusting to {} hardware bands...",
-                            "[INFO]".bold().blue(),
-                            p.bands.len(),
-                            max_bands
-                        );
-                        p.bands = decimate_bands(&p.bands, max_bands, true, 48000.0);
+                    DeviceArch::WalkPlay { max_bands } => {
+                        if p.bands.len() != max_bands {
+                            println!(
+                                "{} Preset has {} bands; adjusting to {} hardware bands...",
+                                "[INFO]".bold().blue(),
+                                p.bands.len(),
+                                max_bands
+                            );
+                            p.bands = decimate_bands(&p.bands, max_bands, true, 48000.0);
+                        }
+                        let (wp_slot, no_high_shelf) = walkplay_slot_and_shelf_rule(v, p_id, None);
+                        println!("{}", format!("[FLASH] Saving preset '{}' to persistent WalkPlay NVRAM (Slot {})...", p.name, wp_slot).bold().cyan());
+                        for (i, b) in p.bands.iter().enumerate() {
+                            let eff_gain = if b.enabled { b.gain } else { 0.0 };
+                            let tx_type = coerce_walkplay_filter_type(b.filter_type, no_high_shelf);
+                            let pkt = dac_peq_core::codec::walkplay::encode_walkplay_filter_packet(
+                                i as u8,
+                                b.freq,
+                                eff_gain,
+                                b.q,
+                                tx_type,
+                                wp_slot,
+                            )?;
+                            println!("    Band #{}: {:02X?}", i + 1, pkt);
+                        }
+                        let gain_pkt = encode_walkplay_global_gain(p.preamp);
+                        println!("    Global Gain: {:02X?}", gain_pkt);
+                        for (i, c) in get_walkplay_commit_sequence().iter().enumerate() {
+                            println!("    Commit step #{}: {:02X?}", i + 1, c);
+                        }
+                        println!("{} Verified safety guard & simulated hardware commit (Dry-run mode active).", "[DRY-RUN OK]".bold().green());
+                        return Ok(());
                     }
-                    let (wp_slot, no_high_shelf) = walkplay_slot_and_shelf_rule(v, p_id, None);
-                    println!("{}", format!("[FLASH] Saving preset '{}' to persistent WalkPlay NVRAM (Slot {})...", p.name, wp_slot).bold().cyan());
-                    for (i, b) in p.bands.iter().enumerate() {
-                        let eff_gain = if b.enabled { b.gain } else { 0.0 };
-                        let tx_type = coerce_walkplay_filter_type(b.filter_type, no_high_shelf);
-                        let pkt = dac_peq_core::codec::walkplay::encode_walkplay_filter_packet(
-                            i as u8,
-                            b.freq,
-                            eff_gain,
-                            b.q,
-                            tx_type,
-                            wp_slot,
-                        )?;
-                        println!("    Band #{}: {:02X?}", i + 1, pkt);
+                    DeviceArch::KtMicro { clock_divisor_2x } => {
+                        if p.bands.len() > 5 {
+                            println!(
+                                "{} Preset has {} bands; decimating to 5 hardware bands...",
+                                "[INFO]".bold().blue(),
+                                p.bands.len()
+                            );
+                            p.bands = decimate_bands(&p.bands, 5, true, 48000.0);
+                        }
+                        println!("{}", format!("[FLASH] Saving preset '{}' to persistent NVRAM (Slot {})...", p.name, slot).bold().cyan());
+                        let reports = encode_preset_payload(&p, v, p_id, slot, clock_divisor_2x, true)?;
+                        println!("  Generated {} low-level HID reports (including 0x53 COMMIT).", reports.len());
+                        for (i, r) in reports.iter().enumerate() {
+                            let b = r.as_bytes();
+                            println!("    Report #{}: {:02X?}", i + 1, b);
+                        }
+                        println!("{} Verified safety guard & simulated hardware commit (Dry-run mode active).", "[DRY-RUN OK]".bold().green());
+                        return Ok(());
                     }
-                    let gain_pkt = encode_walkplay_global_gain(p.preamp);
-                    println!("    Global Gain: {:02X?}", gain_pkt);
-                    for (i, c) in get_walkplay_commit_sequence().iter().enumerate() {
-                        println!("    Commit step #{}: {:02X?}", i + 1, c);
-                    }
-                    println!("{} Verified safety guard & simulated hardware commit (Dry-run mode active).", "[DRY-RUN OK]".bold().green());
-                    return Ok(());
-                } else {
-                    if p.bands.len() > 5 {
-                        println!(
-                            "{} Preset has {} bands; decimating to 5 hardware bands...",
-                            "[INFO]".bold().blue(),
-                            p.bands.len()
-                        );
-                        p.bands = decimate_bands(&p.bands, 5, true, 48000.0);
-                    }
-                    println!("{}", format!("[FLASH] Saving preset '{}' to persistent NVRAM (Slot {})...", p.name, slot).bold().cyan());
-                    let reports = encode_preset_payload(&p, v, p_id, slot, true, true)?;
-                    println!("  Generated {} low-level HID reports (including 0x53 COMMIT).", reports.len());
-                    for (i, r) in reports.iter().enumerate() {
-                        let b = r.as_bytes();
-                        println!("    Report #{}: {:02X?}", i + 1, b);
-                    }
-                    println!("{} Verified safety guard & simulated hardware commit (Dry-run mode active).", "[DRY-RUN OK]".bold().green());
-                    return Ok(());
                 }
             }
 
@@ -1022,19 +1017,19 @@ fn main() -> Result<()> {
         }
 
         Commands::Udev => {
-            println!(r#"# /etc/udev/rules.d/99-dac-peq.rules
+            println!(r#"# /etc/udev/rules.d/70-dac-peq.rules
 # udev rules for dac-peq-manager
 # Grants unprivileged user access to supported USB-C DAC dongles and DSP cables for WebHID and CLI.
 #
 # Installation:
-#   sudo cp udev/99-dac-peq.rules /etc/udev/rules.d/
+#   sudo cp udev/70-dac-peq.rules /etc/udev/rules.d/
 #   sudo udevadm control --reload-rules && sudo udevadm trigger
 
 # KTMicro / Kiwi Ears (Allegro Mini, Allegro Pro, S-Link) / Moondrop (FreeDSP, May) / BASN BmasterX
 SUBSYSTEM=="usb", ATTRS{{idVendor}}=="31b2", TAG+="uaccess"
 KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{{idVendor}}=="31b2", MODE="0666", TAG+="uaccess"
 
-# WalkPlay / CrinEar (Protocol Micro, Protocol Max) / Tanchjim (SPACE Pro 0x4307, STARGATE II) / TTGK
+# WalkPlay / CrinEar (Protocol Micro, Protocol Max) / Tanchjim (SPACE Pro 0x4307, STARGATE II) / Kiwi Ears AD1 (0x20E3) / TTGK
 SUBSYSTEM=="usb", ATTRS{{idVendor}}=="3302", TAG+="uaccess"
 KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{{idVendor}}=="3302", MODE="0666", TAG+="uaccess"
 
@@ -1054,4 +1049,37 @@ KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{{idVendor}}=="262a", MODE="0666", 
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_device_arch_table_driven() {
+        assert_eq!(
+            resolve_device_arch(0x3302, 0x20E3, Some("AD1"), 0x0001),
+            Some(DeviceArch::KtMicro { clock_divisor_2x: true })
+        );
+        assert_eq!(
+            resolve_device_arch(0x3302, 0x2017, None, 0x0100),
+            Some(DeviceArch::KtMicro { clock_divisor_2x: true })
+        );
+        assert_eq!(
+            resolve_device_arch(0x3302, 0xC20F, None, 0x0100),
+            Some(DeviceArch::WalkPlay { max_bands: 8 })
+        );
+        assert_eq!(
+            resolve_device_arch(0x3302, 0x43CC, None, 0x0100),
+            Some(DeviceArch::WalkPlay { max_bands: 10 })
+        );
+        assert_eq!(
+            resolve_device_arch(0x31B2, 0x0112, None, 0x0100),
+            Some(DeviceArch::Moondrop)
+        );
+        assert_eq!(
+            resolve_device_arch(0x3302, 0x3365, None, 0x0100),
+            None
+        );
+    }
 }

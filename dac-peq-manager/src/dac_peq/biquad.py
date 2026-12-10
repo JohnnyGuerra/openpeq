@@ -659,7 +659,7 @@ def validate_hardware_bands(target_bands: int, architecture: str) -> Tuple[int, 
     arch = architecture.lower()
     if arch == "ktmicro_dsp" and target_bands > 5:
         return 5, f"KTMicro KT02H20 hardware is physically limited to 5 biquads. Target clamped from {target_bands} to 5 bands."
-    if arch == "moondrop_dsp" and target_bands > 9:
+    if arch in ("moondrop_dsp", "moondrop_gen1_dsp") and target_bands > 9:
         return 9, f"Moondrop FreeDSP hardware supports a maximum of 9 biquads. Target clamped from {target_bands} to 9 bands."
     return target_bands, None
 
