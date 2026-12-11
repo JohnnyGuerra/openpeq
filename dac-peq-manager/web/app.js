@@ -44,6 +44,7 @@ import {
   encodeMoondropReport,
   MOONDROP_GEN1_REPORT_ID,
   encodeMoondropGen1Packets,
+  encodeMoondropGen1SelectCustom,
   encodeWalkplayFilterPacket,
   encodeWalkplayGlobalGain,
   getWalkplayTempWritePacket,
@@ -1083,7 +1084,13 @@ export async function initializeDevice(dev, isSilent = false) {
     }
 
     if (!isSilent) {
-      showToast(`Connected to ${dacMatch ? dacMatch.name : prodName}! (${quirks.reason})`);
+      if (isMoondropGen1Dsp(dev)) {
+        showToast(
+          `Connected to ${dacMatch ? dacMatch.name : prodName}! Use 'Save to NVRAM' to apply EQ (live RAM preview is not supported on Gen 1).`
+        );
+      } else {
+        showToast(`Connected to ${dacMatch ? dacMatch.name : prodName}! (${quirks.reason})`);
+      }
     }
   } catch (err) {
     console.error("Device init error:", err);
@@ -1239,11 +1246,13 @@ async function applyToDevice(commitFlash = false) {
   isApplyingToDevice = true;
   try {
     // Automatic First-Commit Stock Safety Snapshot
-    if (commitFlash && connectedHidDevice && !isDemoMode) {
+    if (commitFlash && connectedHidDevice && !isDemoMode && !isMoondropGen1Dsp(connectedHidDevice)) {
       if (!hasStockBackup(connectedHidDevice, slotId)) {
         try {
           const quirks = detectFirmwareQuirks(connectedHidDevice);
-          const isMoondrop = activeHardwareBands === 9 || isMoondropFreeDsp(connectedHidDevice);
+          const isMoondrop =
+            !isMoondropGen1Dsp(connectedHidDevice) &&
+            (activeHardwareBands === 9 || isMoondropFreeDsp(connectedHidDevice));
           const isWalkplay = activeHardwareBands === 8 || activeHardwareBands === 10 || isWalkplayDsp(connectedHidDevice);
           let currentDacState;
           if (isWalkplay) {
@@ -1335,39 +1344,87 @@ async function applyToDevice(commitFlash = false) {
 
       // Branch 2a: Moondrop Gen 1 (0x35D8: FreeDSP 1st Gen / MAY / DUSK-SP) 9-Band Q2.22 Protocol
       if (isMoondropGen1Dsp(connectedHidDevice)) {
-        const packets = encodeMoondropGen1Packets(currentPreset.bands, currentPreset.preamp, commitFlash);
-        if (commitFlash) {
-          isRebootingPostCommit = true;
+        if (!commitFlash) {
+          showToast(
+            "Moondrop FreeDSP (1st Gen) does not support live RAM preview — click 'Save to NVRAM' to commit EQ to the cable (restarts USB briefly).",
+            "info"
+          );
+          return;
         }
+
+        const packets = encodeMoondropGen1Packets(currentPreset.bands, currentPreset.preamp, true);
+        const prevDev = connectedHidDevice;
+        const gen1Filter = [{ vendorId: prevDev.vendorId, productId: prevDev.productId }];
+        isRebootingPostCommit = true;
         try {
           for (let i = 0; i < packets.length; i++) {
             if (isDemoMode) {
               console.log(`[Demo Mode Moondrop Gen 1 Tx ${i + 1}/${packets.length}]`, packets[i]);
             } else {
-              await sendSafeHidReport(connectedHidDevice, MOONDROP_GEN1_REPORT_ID, packets[i]);
-              await new Promise((r) => setTimeout(r, 8));
+              await sendSafeHidReport(prevDev, MOONDROP_GEN1_REPORT_ID, packets[i]);
+              await new Promise((r) => setTimeout(r, 25));
             }
           }
+          console.log(`[Moondrop Gen 1] Sent ${packets.length} frames (incl. 0xDC 0xFF commit); waiting for USB restart...`);
         } catch (gen1Err) {
           // The final 0xFF commit frame restarts the cable on USB; a disconnect on that frame is expected.
-          if (!commitFlash) throw gen1Err;
           console.warn("Moondrop Gen 1 post-commit USB reboot:", gen1Err);
         }
 
-        if (commitFlash) {
-          const stats = recordFlashCommit(connectedHidDevice);
-          updateFlashCounterBadge(connectedHidDevice);
-          showToast(`9-Band PEQ saved to Moondrop Gen 1 NVRAM (Commit #${stats.total})! Awaiting USB re-enumeration...`);
-          const reenumerated = await waitForUsbReenumeration(navigator.hid, KTMICRO_FILTERS, 4000, 200);
-          isRebootingPostCommit = false;
-          if (reenumerated) {
-            await initializeDevice(reenumerated, true);
-            showToast("Moondrop Gen 1 USB re-enumeration verified (Custom EQ saved to flash)!");
+        const stats = recordFlashCommit(prevDev);
+        updateFlashCounterBadge(prevDev);
+        showToast(`9-Band PEQ sent to Moondrop Gen 1 (Commit #${stats.total})! Waiting for cable USB restart...`);
+
+        let sawUsbRestart = false;
+        const reenumerated = await waitForUsbReenumeration(
+          navigator.hid,
+          gen1Filter,
+          6000,
+          200,
+          {
+            requireDisconnect: true,
+            previousDevice: prevDev,
+            initialGraceMs: 900,
+            onDisconnect: () => {
+              sawUsbRestart = true;
+            },
           }
-          triggerDelightPrompt();
+        );
+        isRebootingPostCommit = false;
+
+        if (reenumerated) {
+          await initializeDevice(reenumerated, true);
+          try {
+            await new Promise((r) => setTimeout(r, 150));
+            if (!isDemoMode) {
+              await sendSafeHidReport(
+                reenumerated,
+                MOONDROP_GEN1_REPORT_ID,
+                encodeMoondropGen1SelectCustom()
+              );
+              await new Promise((r) => setTimeout(r, 25));
+            }
+          } catch (selErr) {
+            console.warn("Moondrop Gen 1 post-reboot Custom EQ select error:", selErr);
+          }
+          console.log(
+            `[Moondrop Gen 1] Post-commit restart detected: ${sawUsbRestart}; Custom EQ (0x5A 0x00) selected.`
+          );
+          if (sawUsbRestart) {
+            showToast("Moondrop Gen 1 USB restart verified — Custom EQ saved to flash and selected!");
+          } else {
+            showToast(
+              "Moondrop Gen 1 commit sent, but no USB restart was detected. If the sound did not change, unplug/replug or check the browser console (WebHID cannot poll GET_REPORT).",
+              "warning"
+            );
+          }
         } else {
-          showToast("9-Band PEQ written to Moondrop Gen 1 live DSP RAM!");
+          showToast(
+            "Moondrop Gen 1 did not reconnect automatically after commit — unplug/replug or click Connect DAC.",
+            "warning"
+          );
         }
+        triggerDelightPrompt();
         return;
       }
 
@@ -1738,6 +1795,9 @@ export async function clearDeviceFlash() {
 function triggerAutoApply() {
   const autoApply = document.getElementById("chkAutoApply")?.checked;
   if (!autoApply) return;
+  if (connectedHidDevice && !isDemoMode && isMoondropGen1Dsp(connectedHidDevice)) {
+    return;
+  }
   clearTimeout(autoApplyTimer);
   const isWalkplay = activeHardwareBands === 8 || activeHardwareBands === 10 || (connectedHidDevice && isWalkplayDsp(connectedHidDevice));
   const debounceMs = isWalkplay ? 120 : 75;

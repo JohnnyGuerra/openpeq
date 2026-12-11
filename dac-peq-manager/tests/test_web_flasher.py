@@ -2075,6 +2075,118 @@ def test_web_moondrop_freedsp_gen1_filter_guard_and_codec():
     assert is_ktmicro_candidate({"vendor_id": 0x35D8, "product_id": 0x1496, "product_string": "FreeDSP"}) is False
 
 
+def test_web_moondrop_gen1_commit_reboot_and_guardrails():
+    """Verify Gen 1 Custom EQ select frame, disconnect-aware USB re-enumeration, and app.js commit/live-RAM guardrails."""
+    res = run_node_eval("""
+    import {
+      encodeMoondropGen1SelectCustom,
+      waitForUsbReenumeration,
+    } from "./modules/hid_transport.js";
+
+    const selectPkt = encodeMoondropGen1SelectCustom();
+    const selView = new DataView(selectPkt.buffer, selectPkt.byteOffset, selectPkt.byteLength);
+
+    // Mock WebHID API to test requireDisconnect behavior
+    const oldDev = { vendorId: 0x35d8, productId: 0x1496, productName: "FreeDSP", tag: "old" };
+    const newDev = { vendorId: 0x35d8, productId: 0x1496, productName: "FreeDSP", tag: "new" };
+    let attached = true;
+    const listeners = { connect: new Set(), disconnect: new Set() };
+    const fakeHid = {
+      addEventListener(type, fn) {
+        listeners[type]?.add(fn);
+      },
+      removeEventListener(type, fn) {
+        listeners[type]?.delete(fn);
+      },
+      async getDevices() {
+        return attached ? [oldDev] : [];
+      },
+      emit(type, dev) {
+        for (const fn of [...(listeners[type] || [])]) {
+          fn({ device: dev });
+        }
+      },
+    };
+
+    let resolved = null;
+    let disconnectCount = 0;
+    const waitPromise = waitForUsbReenumeration(
+      fakeHid,
+      [{ vendorId: 0x35d8, productId: 0x1496 }],
+      1500,
+      15,
+      {
+        requireDisconnect: true,
+        previousDevice: oldDev,
+        initialGraceMs: 20,
+        onDisconnect: () => {
+          disconnectCount += 1;
+        },
+      }
+    ).then((d) => {
+      resolved = d;
+      return d;
+    });
+
+    // While oldDev remains attached across several polls, waitPromise must NOT settle.
+    await new Promise((r) => setTimeout(r, 70));
+    const settledBeforeDisconnect = resolved !== null;
+    const disconnectBeforeEvent = disconnectCount;
+
+    // Simulate real USB restart: device detaches, then new handle connects.
+    attached = false;
+    fakeHid.emit("disconnect", oldDev);
+    await new Promise((r) => setTimeout(r, 25));
+    const disconnectAfterEvent = disconnectCount;
+    const settledBeforeReconnect = resolved !== null;
+
+    attached = true;
+    fakeHid.emit("connect", newDev);
+    const finalDev = await waitPromise;
+
+    console.log(JSON.stringify({
+      selectLen: selectPkt.byteLength,
+      selectHeader: Array.from(selectPkt.slice(0, 9)),
+      selectDword0: selView.getInt32(9, true),
+      selectDword1: selView.getInt32(13, true),
+      settledBeforeDisconnect,
+      disconnectBeforeEvent,
+      disconnectAfterEvent,
+      settledBeforeReconnect,
+      resolvedTag: finalDev?.tag || null,
+      listenersCleaned: listeners.connect.size === 0 && listeners.disconnect.size === 0,
+    }));
+    """)
+
+    assert res["selectLen"] == 61
+    assert res["selectHeader"] == [0x00, 0x0D, 0x00, 0x5A, 0x00, 0x00, 0x23, 0x2D, 0xB3]
+    assert res["selectDword0"] == 0x5A
+    assert res["selectDword1"] == 0
+    assert res["settledBeforeDisconnect"] is False
+    assert res["disconnectBeforeEvent"] == 0
+    assert res["disconnectAfterEvent"] == 1
+    assert res["settledBeforeReconnect"] is False
+    assert res["resolvedTag"] == "new"
+    assert res["listenersCleaned"] is True
+
+    app_js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
+    index_html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+
+    # Bug #1: triggerAutoApply and non-commit Apply must not silently pretend live RAM works on Gen 1
+    trigger_block = app_js.split("function triggerAutoApply()", 1)[1].split("function ", 1)[0]
+    assert "isMoondropGen1Dsp(connectedHidDevice)" in trigger_block
+
+    apply_block = app_js.split("async function applyToDevice(", 1)[1].split("async function readFromDevice(", 1)[0]
+    assert "!isMoondropGen1Dsp(connectedHidDevice)" in apply_block.split("Branch 1:", 1)[0]
+    gen1_block = apply_block.split("// Branch 2a: Moondrop Gen 1", 1)[1].split("// Branch 2: Moondrop FreeDSP", 1)[0]
+    assert "if (!commitFlash)" in gen1_block
+    assert "Save to NVRAM" in gen1_block
+    assert "setTimeout(r, 25)" in gen1_block
+    assert "requireDisconnect: true" in gen1_block
+    assert "encodeMoondropGen1SelectCustom()" in gen1_block
+    assert "app.js?v=20261211_01" in index_html
+
+
 
 
 

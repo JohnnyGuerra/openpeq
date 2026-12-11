@@ -466,28 +466,69 @@ export function encodeMoondropGen1Packets(bands, preampDb = 0.0, commitFlash = t
   return packets;
 }
 
+export function encodeMoondropGen1SelectCustom() {
+  return buildMoondropGen1Frame(0x5a, 0x00, [0x5a, 0]);
+}
+
 // ── Event-Driven Post-Commit USB Re-Enumeration Watcher ───────────────────────
-export function waitForUsbReenumeration(hidApi, filters = KTMICRO_FILTERS, timeoutMs = 4000, pollIntervalMs = 200) {
+export function waitForUsbReenumeration(
+  hidApi,
+  filters = KTMICRO_FILTERS,
+  timeoutMs = 4000,
+  pollIntervalMs = 200,
+  options = {}
+) {
   if (!hidApi) return Promise.resolve(null);
+
+  const {
+    requireDisconnect = false,
+    previousDevice = null,
+    initialGraceMs = 250,
+    onDisconnect = null,
+  } = options || {};
+
+  const matchesFilters = (d) =>
+    Boolean(d) &&
+    filters.some(
+      (f) => f.vendorId === d.vendorId && (f.productId === undefined || f.productId === d.productId)
+    );
 
   return new Promise((resolve) => {
     let settled = false;
+    let sawDisconnect = !requireDisconnect;
+    let graceTimer = null;
     let pollTimer = null;
     let timeoutTimer = null;
 
     const cleanup = () => {
       settled = true;
+      if (graceTimer) clearTimeout(graceTimer);
       if (pollTimer) clearInterval(pollTimer);
       if (timeoutTimer) clearTimeout(timeoutTimer);
       if (typeof hidApi.removeEventListener === "function") {
         hidApi.removeEventListener("connect", onConnect);
+        if (requireDisconnect) {
+          hidApi.removeEventListener("disconnect", onDisconnectEvent);
+        }
+      }
+    };
+
+    const onDisconnectEvent = (e) => {
+      if (settled) return;
+      const dev = e && e.device;
+      if (!dev || matchesFilters(dev) || (previousDevice && dev === previousDevice)) {
+        if (!sawDisconnect) {
+          sawDisconnect = true;
+          if (typeof onDisconnect === "function") onDisconnect(dev);
+        }
       }
     };
 
     const onConnect = (e) => {
       if (settled) return;
       const dev = e && e.device;
-      if (dev && filters.some((f) => f.vendorId === dev.vendorId)) {
+      if (matchesFilters(dev)) {
+        sawDisconnect = true;
         cleanup();
         resolve(dev);
       }
@@ -495,28 +536,39 @@ export function waitForUsbReenumeration(hidApi, filters = KTMICRO_FILTERS, timeo
 
     if (typeof hidApi.addEventListener === "function") {
       hidApi.addEventListener("connect", onConnect);
+      if (requireDisconnect) {
+        hidApi.addEventListener("disconnect", onDisconnectEvent);
+      }
     }
 
-    // Also poll getDevices() every 200ms after a 250ms initial reboot grace window
-    setTimeout(() => {
+    // Also poll getDevices() every pollIntervalMs after an initial reboot grace window
+    graceTimer = setTimeout(() => {
       if (settled) return;
       pollTimer = setInterval(async () => {
         if (settled) return;
         try {
-          const paired = await hidApi.getDevices();
-          if (paired && paired.length > 0) {
-            const matchedList = paired.filter((d) => filters.some((f) => f.vendorId === d.vendorId));
-            const matched = selectBestHidDevice(matchedList);
-            if (matched) {
+          const paired = (await hidApi.getDevices()) || [];
+          const matchedList = paired.filter(matchesFilters);
+          const matched = selectBestHidDevice(matchedList);
+          if (requireDisconnect && !sawDisconnect) {
+            if (!matched) {
+              sawDisconnect = true;
+              if (typeof onDisconnect === "function") onDisconnect(null);
+            } else if (previousDevice && matched !== previousDevice) {
+              sawDisconnect = true;
+              if (typeof onDisconnect === "function") onDisconnect(previousDevice);
               cleanup();
               resolve(matched);
             }
+          } else if (matched) {
+            cleanup();
+            resolve(matched);
           }
         } catch {
           // Ignore transient USB bus enumeration errors during reboot
         }
       }, pollIntervalMs);
-    }, 250);
+    }, initialGraceMs);
 
     timeoutTimer = setTimeout(async () => {
       if (settled) return;
@@ -524,7 +576,7 @@ export function waitForUsbReenumeration(hidApi, filters = KTMICRO_FILTERS, timeo
       try {
         const paired = await hidApi.getDevices();
         if (paired && paired.length > 0) {
-          const matchedList = paired.filter((d) => filters.some((f) => f.vendorId === d.vendorId));
+          const matchedList = paired.filter(matchesFilters);
           fallbackDevice = selectBestHidDevice(matchedList);
         }
       } catch {
