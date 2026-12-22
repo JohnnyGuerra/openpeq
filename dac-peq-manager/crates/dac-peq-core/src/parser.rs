@@ -56,8 +56,11 @@ pub fn parse_preset_permissive(text: &str) -> Result<ParsedPreset> {
         return Err(DacError::Parse("Preset text is empty".to_string()));
     }
 
-    // 1. AutoEQ GraphicEQ single-line format
-    if clean.to_ascii_lowercase().starts_with("graphiceq") {
+    // 1. AutoEQ GraphicEQ single-line format (only when no other APO directives exist)
+    if clean.to_ascii_lowercase().starts_with("graphiceq")
+        && !clean.contains('\n')
+        && !clean.contains('\r')
+    {
         return parse_graphiceq(clean);
     }
 
@@ -471,12 +474,12 @@ pub fn parse_apo_filter_line(line: &str, sample_rate: f64) -> Option<BiquadBand>
                 i += 1;
                 continue;
             }
-            "LSQ" | "LSC" | "LOW_SHELF" | "LOWSHELF" | "LS" => {
+            "LSQ" | "LSC" | "LSH" | "LOW_SHELF" | "LOWSHELF" | "LS" => {
                 filter_type = FilterType::LowShelf;
                 i += 1;
                 continue;
             }
-            "HSQ" | "HSC" | "HIGH_SHELF" | "HIGHSHELF" | "HS" => {
+            "HSQ" | "HSC" | "HSH" | "HIGH_SHELF" | "HIGHSHELF" | "HS" => {
                 filter_type = FilterType::HighShelf;
                 i += 1;
                 continue;

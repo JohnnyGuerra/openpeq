@@ -124,6 +124,7 @@ fn test_greedy_accumulation_reduces_rms_on_multi_peak_curve() {
         correction_amount: 1.0,
         anchor_shelves: false,
         fs: 48_000.0,
+        ..FitOptions::default()
     };
 
     let preset = fit_measurement_with_options(&raw_text, StandardTarget::IefNeutral, 5, &opts)
@@ -175,6 +176,7 @@ fn test_upper_limit_hz_prevents_corrections_above_limit() {
         correction_amount: 1.0,
         anchor_shelves: true,
         fs: 48_000.0,
+        ..FitOptions::default()
     };
 
     let preset = fit_measurement_with_options(&raw_text, StandardTarget::IefNeutral, 5, &opts)
@@ -219,6 +221,7 @@ fn test_max_boost_zero_cuts_only_mode() {
         correction_amount: 1.0,
         anchor_shelves: true,
         fs: 48_000.0,
+        ..FitOptions::default()
     };
 
     let preset = fit_measurement_with_options(&raw_text, StandardTarget::IefNeutral, 5, &opts)
@@ -269,6 +272,7 @@ fn test_smoothing_oct_attenuates_narrow_spike() {
         correction_amount: 1.0,
         anchor_shelves: false,
         fs: 48_000.0,
+        ..FitOptions::default()
     };
     let smoothed_opts = FitOptions {
         smoothing_oct: 0.5,
@@ -316,6 +320,7 @@ fn test_negative_correction_amount_inverts_direction() {
         correction_amount: 1.0,
         anchor_shelves: false,
         fs: 48_000.0,
+        ..FitOptions::default()
     };
     let neg_opts = FitOptions {
         correction_amount: -1.0,

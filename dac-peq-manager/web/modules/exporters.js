@@ -265,6 +265,7 @@ export function parseParametricEq(rawText, defaultName = "imported_peq") {
   let channel = "all"; // all | left | right
   let hasStereo = false;
 
+  let pendingTitle = false;
   for (let i = 0; i < lines.length; i++) {
     let rawLine = lines[i].trim();
     if (!rawLine) continue;
@@ -275,14 +276,7 @@ export function parseParametricEq(rawText, defaultName = "imported_peq") {
       if (match) {
         const rate = parseInt(match[1], 10);
         sampleRate = Math.max(40000, Math.min(384000, rate || 48000));
-        
-        // Peek at next line for name
-        if (i + 1 < lines.length) {
-          const nextLine = lines[i + 1].trim();
-          if (nextLine && !/^#(?:\s*Preset:|\s*Name:|\s*Profile:|\s*Description:|\s*Keep|\s*Starting|\s*End|\s*Added|\s*Correction|\s*Preference|\s*Manual|\s*None|\s*Left\/right)/i.test(nextLine)) {
-            name = nextLine.replace(/^#\s*/, "");
-          }
-        }
+        pendingTitle = true;
         continue;
       }
 
@@ -290,8 +284,14 @@ export function parseParametricEq(rawText, defaultName = "imported_peq") {
       const lower = commentBody.toLowerCase();
       if (lower.startsWith("preset:") || lower.startsWith("name:") || lower.startsWith("profile:")) {
         name = commentBody.split(":")[1].trim();
+        pendingTitle = false;
       } else if (lower.startsWith("description:")) {
         description = commentBody.split(":")[1].trim();
+      } else if (pendingTitle) {
+        if (commentBody && !/^(?:Preset:|Name:|Profile:|Description:|Keep |Starting |End |Added |Correction|Preference|Manual|None|Left\/right)/i.test(commentBody)) {
+          name = commentBody;
+        }
+        pendingTitle = false;
       }
       continue;
     }
@@ -370,11 +370,19 @@ export function parseParametricEq(rawText, defaultName = "imported_peq") {
         }
       }
 
-      // 3. Convert BW to Q
-      if (ftype === "PK" && bw !== null && !isNaN(bw)) {
+      // 3. Convert BW to Q (guarded against bw <= 0 and sin(w0) == 0)
+      if (ftype === "PK" && bw !== null && Number.isFinite(bw) && bw > 0 && freq !== null && Number.isFinite(freq) && freq > 0) {
         const w0 = (2 * Math.PI * freq) / sampleRate;
-        const qVal = 1 / (2 * Math.sinh((Math.LN2 / 2) * bw * w0 / Math.sin(w0)));
-        q = Math.max(0.01, Math.min(1000, qVal));
+        const sinW0 = Math.sin(w0);
+        if (Math.abs(sinW0) > 1e-12) {
+          const denom = 2 * Math.sinh(((Math.LN2 / 2) * bw * w0) / sinW0);
+          if (Number.isFinite(denom) && Math.abs(denom) > 1e-12) {
+            const qVal = 1 / denom;
+            if (Number.isFinite(qVal)) {
+              q = Math.max(0.01, Math.min(1000, qVal));
+            }
+          }
+        }
       }
 
       if (freq !== null && !isNaN(freq) && gain !== null && !isNaN(gain)) {
@@ -442,7 +450,7 @@ export function parseParametricEq(rawText, defaultName = "imported_peq") {
   }
 
   if (hasStereo) {
-    warnings.push("Mixed channel configuration detected. Outputting as unified stereo profile.");
+    warnings.push("Stereo Channel: L/R EQ detected; keeping shared + L bands only (R omitted).");
   }
 
   if (target_curve.length > 0 && finalBands.length > 0) {

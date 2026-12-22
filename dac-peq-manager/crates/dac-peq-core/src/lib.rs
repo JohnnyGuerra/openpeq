@@ -6,6 +6,7 @@ pub mod fitter;
 pub mod models;
 pub mod optimizer;
 pub mod parser;
+pub mod peq_fit;
 
 pub use biquad::*;
 pub use codec::*;
@@ -15,3 +16,4 @@ pub use fitter::*;
 pub use models::*;
 pub use optimizer::*;
 pub use parser::*;
+pub use peq_fit::*;

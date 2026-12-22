@@ -1,5 +1,6 @@
 use crate::biquad::{compute_composite_response, generate_log_frequencies};
 use crate::models::{BiquadBand, CurveDifference, FilterType};
+use crate::peq_fit::{fit_curve_lm, LmFitConfig};
 
 pub fn score_band(b: &BiquadBand) -> f64 {
     if !b.enabled {
@@ -252,6 +253,11 @@ pub fn decimate_bands(
 
     if refit_gains {
         result = refit_decimated_gains(&working_bands, &result, fs);
+        let (lm_bands, lm_diff) = optimize_bands_lm_internal(&working_bands, target_count, fs);
+        let heuristic_diff = calculate_curve_difference(&working_bands, 0.0, &result, 0.0, fs, 241);
+        if !lm_bands.is_empty() && lm_diff.rms_db < heuristic_diff.rms_db {
+            return lm_bands;
+        }
     }
 
     result.sort_by(|a, b| {
@@ -265,6 +271,79 @@ pub fn decimate_bands(
     }
 
     result
+}
+
+fn optimize_bands_lm_internal(
+    working_bands: &[BiquadBand],
+    target_count: usize,
+    fs: f64,
+) -> (Vec<BiquadBand>, CurveDifference) {
+    let freqs = generate_log_frequencies(20.0, 20000.0, 241);
+    let target_curve = compute_composite_response(working_bands, 0.0, &freqs, fs);
+    let cfg = LmFitConfig {
+        fs,
+        max_filters: target_count,
+        upper_limit_hz: 18000.0,
+        min_gain_db: -18.0,
+        max_boost_db: 18.0,
+        min_q: 0.4,
+        max_q: 10.0,
+        anchor_shelves: true,
+        tolerance_db: 0.08,
+        overlap_weight: 0.0005,
+    };
+    let mut lm = fit_curve_lm(&freqs, &target_curve, &cfg);
+    lm.bands.sort_by(|a, b| a.freq.partial_cmp(&b.freq).unwrap_or(std::cmp::Ordering::Equal));
+    for (i, b) in lm.bands.iter_mut().enumerate() {
+        b.index = Some(i + 1);
+    }
+    let diff = calculate_curve_difference(working_bands, 0.0, &lm.bands, 0.0, fs, 241);
+    (lm.bands, diff)
+}
+
+/// Optimize `bands` down to `target_bands` using joint Levenberg-Marquardt fitting,
+/// choosing whichever of LM or heuristic decimation achieves lower RMS error.
+pub fn optimize_bands_lm(
+    bands: &[BiquadBand],
+    target_bands: usize,
+    fs: f64,
+) -> (Vec<BiquadBand>, CurveDifference) {
+    let target_count = target_bands.max(1);
+    let active_bands: Vec<BiquadBand> = bands.iter().filter(|b| b.enabled).cloned().collect();
+    let working_bands = if active_bands.is_empty() {
+        bands.to_vec()
+    } else {
+        active_bands
+    };
+
+    if working_bands.is_empty() {
+        return (
+            Vec::new(),
+            CurveDifference {
+                rms_db: 0.0,
+                max_diff_db: 0.0,
+                max_diff_freq: 1000.0,
+                pinna_rms_db: 0.0,
+            },
+        );
+    }
+
+    if working_bands.len() <= target_count {
+        let out = decimate_bands(bands, target_count, false, fs);
+        let diff = calculate_curve_difference(&working_bands, 0.0, &out, 0.0, fs, 241);
+        return (out, diff);
+    }
+
+    let heuristic = decimate_bands(bands, target_count, false, fs);
+    let heuristic_refit = refit_decimated_gains(&working_bands, &heuristic, fs);
+    let heuristic_diff = calculate_curve_difference(&working_bands, 0.0, &heuristic_refit, 0.0, fs, 241);
+    let (lm_bands, lm_diff) = optimize_bands_lm_internal(&working_bands, target_count, fs);
+
+    if !lm_bands.is_empty() && lm_diff.rms_db <= heuristic_diff.rms_db {
+        (lm_bands, lm_diff)
+    } else {
+        (heuristic_refit, heuristic_diff)
+    }
 }
 
 pub fn calculate_curve_difference(
