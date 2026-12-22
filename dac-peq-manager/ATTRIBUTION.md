@@ -67,6 +67,12 @@
 
 ## 2. DSP Mathematics & Acoustic Engineering
 
+### [`EduardR02/unveil-eq`](https://github.com/EduardR02/unveil-eq)
+* **Author:** [@EduardR02](https://github.com/EduardR02)
+* **License:** MIT License
+* **Contribution & Reference:**
+  * Warped-bilinear biquad evaluation & turning-point branch-and-bound preamp, matching-pursuit + Levenberg-Marquardt PEQ fitting, bidirectional boost-slope guard, 1/3-octave pink noise wavetable, ITU-R BS.1770 K-weighted loudness matching, rolling RAM `AudioWorklet` ring buffer, and compact binary AutoEq curve packing.
+
 ### Audio EQ Cookbook (Robert Bristow-Johnson Biquad Formulae)
 * **Author:** Robert Bristow-Johnson (RBJ)
 * **Reference:** [W3C Audio EQ Cookbook](https://www.w3.org/TR/audio-eq-cookbook/)
