@@ -2184,8 +2184,166 @@ def test_web_moondrop_gen1_commit_reboot_and_guardrails():
     assert "setTimeout(r, 25)" in gen1_block
     assert "requireDisconnect: true" in gen1_block
     assert "encodeMoondropGen1SelectCustom()" in gen1_block
-    assert "app.js?v=20261211_01" in index_html
+    assert "app.js?v=20261221_01" in index_html
 
+
+# ── Wave 4: E2E HTML Controls, Real WASM v0.4.0 LM Optimizer & Offline AutoEq Binary Tests ──
+
+
+def test_wave3_html_controls_present_and_unique():
+    """Verify that all 16 new Wave 4 HTML element IDs appear exactly once in index.html."""
+    import re
+
+    html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+
+    ids = [
+        "selSweepSignal",
+        "btnMarkEarPeak",
+        "musicAuditionPanel",
+        "lblMusicStatus",
+        "btnLoadMusicFile",
+        "fileInputMusic",
+        "btnCaptureTab",
+        "btnFreezeTabLoop",
+        "btnMusicPlay",
+        "btnAbEq",
+        "btnAbBypass",
+        "btnBlindTest",
+        "btnBlindReveal",
+        "chkLoudnessMatch",
+        "lblLoudnessTrim",
+        "lblFitAccuracy",
+    ]
+
+    for elem_id in ids:
+        matches = re.findall(rf'id="{re.escape(elem_id)}"', html)
+        assert len(matches) == 1, f"Expected exactly one id '{elem_id}', found {len(matches)}"
+
+
+def test_wasm_v04_lm_optimizer_and_exact_preamp_real():
+    """Verify the real v0.4.0 WASM Levenberg-Marquardt optimizer, exact peak gain, and stereo channel parsing."""
+    js_code = """
+    import { readFileSync } from "node:fs";
+    import * as wasmMod from "./wasm/dac_peq_wasm.js";
+
+    const wasmPath = new URL("./wasm/dac_peq_wasm_bg.wasm", import.meta.url);
+    const wasmBytes = readFileSync(wasmPath);
+    wasmMod.initSync({ module: wasmBytes });
+
+    const version = wasmMod.wasm_version();
+
+    // Realistic 10-band IEM preset (crinacle-ish target style)
+    const bands10 = [
+      { type: "PK", freq: 25, gain: 4.5, q: 1.0, enabled: true },
+      { type: "PK", freq: 60, gain: 3.0, q: 1.0, enabled: true },
+      { type: "PK", freq: 200, gain: -1.5, q: 1.2, enabled: true },
+      { type: "PK", freq: 500, gain: -2.0, q: 1.4, enabled: true },
+      { type: "PK", freq: 1000, gain: 0.0, q: 1.0, enabled: true },
+      { type: "PK", freq: 2500, gain: 2.0, q: 1.5, enabled: true },
+      { type: "PK", freq: 3500, gain: 5.0, q: 2.0, enabled: true },
+      { type: "PK", freq: 5500, gain: -3.0, q: 2.5, enabled: true },
+      { type: "PK", freq: 8000, gain: 2.5, q: 2.0, enabled: true },
+      { type: "PK", freq: 12000, gain: 1.0, q: 1.0, enabled: true },
+    ];
+
+    const lmRes = JSON.parse(wasmMod.optimize_bands_lm_json(JSON.stringify(bands10), 5, 48000));
+
+    // 121-point synthetic target curve for fitting
+    const freqs121 = new Float64Array(121);
+    const db121 = new Float64Array(121);
+    for (let i = 0; i < 121; i++) {
+      const f = 20 * 2 ** (i / 12);
+      freqs121[i] = f;
+      // Gentle bass shelf, mid-range dip, and pinna-gain bump/dip pattern
+      let db = 0;
+      if (f < 100) db += 3 * (1 - f / 100);
+      if (f > 2000 && f < 6000) db -= 2;
+      if (f >= 3000 && f < 4000) db += 4;
+      if (f >= 7000) db -= 1;
+      db121[i] = db;
+    }
+
+    const fitRes = JSON.parse(wasmMod.fit_target_curve_json(freqs121, db121, 5, null));
+
+    // Off-grid Q=40 peak should match exact peak gain calculation
+    const exactPeak = wasmMod.calculate_exact_peak_gain(
+      JSON.stringify([{ type: "PK", freq: 1337.17, gain: 6.0, q: 40.0, enabled: true }]),
+      48000
+    );
+
+    // Stereo APO text with BW Oct 1.0 and Channel: L/R
+    const stereoApo = [
+      "# Unveil EQ - 48000 Hz",
+      "",
+      "# Stereo Test",
+      "Channel: all",
+      "Filter 1: ON PEQ Fc 1000 Hz Gain -3.0 dB BW Oct 1.0",
+      "Channel: L",
+      "Filter 2: ON PK Fc 2000 Hz Gain 2.0 dB Q 1.5",
+      "Channel: R",
+      "Filter 3: ON PK Fc 3000 Hz Gain -2.0 dB Q 1.5",
+    ].join("\\n");
+    const detailed = JSON.parse(wasmMod.parse_preset_detailed_json(stereoApo));
+
+    console.log(JSON.stringify({
+      version,
+      lmBandsLength: lmRes.bands.length,
+      lmRmsDb: lmRes.diff.rms_db,
+      fitBandsLength: fitRes.preset.bands.length,
+      fitPreamp: fitRes.preset.preamp,
+      exactPeak,
+      detailedWarnings: (detailed.warnings || []).length,
+      detailedFirstQ: detailed.bands[0].q,
+    }));
+    """
+    res = run_node_eval(js_code)
+
+    assert res["version"] == "0.4.0"
+    assert res["lmBandsLength"] == 5
+    assert res["lmRmsDb"] < 0.8
+    assert res["fitBandsLength"] == 5
+    assert res["fitPreamp"] <= 0
+    assert abs(res["exactPeak"] - 6.0) < 0.01
+    assert res["detailedWarnings"] >= 1
+    assert abs(res["detailedFirstQ"] - 1.4142) < 0.01
+
+
+def test_offline_autoeq_binary_file_valid():
+    """Verify that the offline AutoEq text/binary catalog files parse, search, and return valid curves."""
+    js_code = """
+    import { readFileSync } from "node:fs";
+    import {
+      parseAutoEqBinaryCatalog,
+      searchBinaryCatalog,
+      getCurveFromBinaryCatalog,
+    } from "./modules/autoeq_binary.js";
+
+    const namesText = readFileSync("./data/autoeq.txt", "utf-8");
+    const binaryBuffer = readFileSync("./data/autoeq.bin");
+    const catalog = parseAutoEqBinaryCatalog(namesText, binaryBuffer);
+
+    const sennheiserHits = searchBinaryCatalog(catalog, "Sennheiser HD 600", 24);
+    const truthearHits = searchBinaryCatalog(catalog, "Truthear", 24);
+
+    const firstCurve = getCurveFromBinaryCatalog(catalog, sennheiserHits[0].binaryIndex);
+
+    console.log(JSON.stringify({
+      count: catalog.count,
+      byteLength: catalog.data.byteLength,
+      sennheiserCount: sennheiserHits.length,
+      truthearCount: truthearHits.length,
+      firstCurveDbLength: firstCurve.db.length,
+      firstCurveFreqsLength: firstCurve.freqs.length,
+    }));
+    """
+    res = run_node_eval(js_code)
+
+    assert res["count"] > 4000
+    assert res["byteLength"] == res["count"] * 121
+    assert res["sennheiserCount"] > 0
+    assert res["truthearCount"] > 0
+    assert res["firstCurveDbLength"] == 121
+    assert res["firstCurveFreqsLength"] == 121
 
 
 
