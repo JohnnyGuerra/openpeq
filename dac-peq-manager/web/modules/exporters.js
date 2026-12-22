@@ -201,7 +201,11 @@ export function formatQudelixText(preset, bands, isFull = false) {
  * Universal Parametric EQ text / GraphWorks / Equalizer APO / CSV parser for Web client.
  */
 export function parseParametricEq(rawText, defaultName = "imported_peq") {
-  const text = (rawText || "").trim();
+  let text = (rawText || "").trim();
+  // 1. Strip leading \uFEFF BOM
+  if (text.startsWith("\uFEFF")) {
+    text = text.slice(1).trim();
+  }
   if (!text) {
     throw new Error("Cannot parse empty configuration.");
   }
@@ -255,12 +259,33 @@ export function parseParametricEq(rawText, defaultName = "imported_peq") {
   let description = "Imported parametric EQ configuration";
   let preamp = 0.0;
   const bands = [];
+  let sampleRate = 48000;
+  let warnings = [];
+  let target_curve = [];
+  let channel = "all"; // all | left | right
+  let hasStereo = false;
 
-  for (let rawLine of lines) {
-    rawLine = rawLine.trim();
+  for (let i = 0; i < lines.length; i++) {
+    let rawLine = lines[i].trim();
     if (!rawLine) continue;
 
-    if (rawLine.startsWith("#") || rawLine.startsWith("//") || rawLine.startsWith(";")) {
+    // 2. Sample rate and naming
+    if (rawLine.startsWith("#")) {
+      const match = rawLine.match(/^#\s*(?:Unveil EQ|EQ Unlocked)\s*-\s*(\d+)\s*Hz/i);
+      if (match) {
+        const rate = parseInt(match[1], 10);
+        sampleRate = Math.max(40000, Math.min(384000, rate || 48000));
+        
+        // Peek at next line for name
+        if (i + 1 < lines.length) {
+          const nextLine = lines[i + 1].trim();
+          if (nextLine && !/^#(?:\s*Preset:|\s*Name:|\s*Profile:|\s*Description:|\s*Keep|\s*Starting|\s*End|\s*Added|\s*Correction|\s*Preference|\s*Manual|\s*None|\s*Left\/right)/i.test(nextLine)) {
+            name = nextLine.replace(/^#\s*/, "");
+          }
+        }
+        continue;
+      }
+
       const commentBody = rawLine.replace(/^[#\/;]+\s*/, "");
       const lower = commentBody.toLowerCase();
       if (lower.startsWith("preset:") || lower.startsWith("name:") || lower.startsWith("profile:")) {
@@ -272,6 +297,31 @@ export function parseParametricEq(rawText, defaultName = "imported_peq") {
     }
 
     const lowerLine = rawLine.toLowerCase();
+
+    // 4. Channel tracking
+    if (lowerLine.startsWith("channel:")) {
+      const ch = lowerLine.split(":")[1].trim();
+      if (ch === "l" || ch === "left") channel = "left";
+      else if (ch === "r" || ch === "right") channel = "right";
+      else if (ch === "l r" || ch === "r l" || ch === "all") channel = "all";
+      
+      if (ch === "l r" || ch === "r l") hasStereo = true;
+      continue;
+    }
+
+    // 5. GraphicEQ
+    if (lowerLine.startsWith("graphiceq:")) {
+      const content = rawLine.split(":")[1].trim();
+      const pairs = content.split(";").map(p => p.trim()).filter(Boolean);
+      for (const pair of pairs) {
+        const [f, g] = pair.split(/\s+/).map(parseFloat);
+        if (!isNaN(f) && !isNaN(g) && f >= 20 && f <= 22000) {
+          target_curve.push([f, g]);
+        }
+      }
+      continue;
+    }
+
     if (lowerLine.startsWith("preamp:") || lowerLine.startsWith("pre-amp:") || lowerLine.startsWith("preamp ") || lowerLine.startsWith("pre-amp ")) {
       const parts = rawLine.includes(":") ? rawLine.split(":")[1] : rawLine.split(/\s+/).slice(1).join(" ");
       const val = parseFloat(parts.replace(/dB/gi, "").replace(/\+/g, "").trim());
@@ -303,7 +353,7 @@ export function parseParametricEq(rawText, defaultName = "imported_peq") {
       const rawType = tokens[0].toUpperCase();
       const ftype = typeMap[rawType] || "PK";
 
-      let freq = null, gain = null, q = null;
+      let freq = null, gain = null, q = null, bw = null;
       for (let i = 0; i < tokens.length; i++) {
         const tLower = tokens[i].toLowerCase();
         if (tLower === "fc" && i + 1 < tokens.length) {
@@ -312,7 +362,19 @@ export function parseParametricEq(rawText, defaultName = "imported_peq") {
           gain = parseFloat(tokens[i + 1].toLowerCase().replace(/db|\+/gi, ""));
         } else if (tLower === "q" && i + 1 < tokens.length) {
           q = parseFloat(tokens[i + 1]);
+        } else if (tLower === "bw" && i + 1 < tokens.length) {
+          let valIdx = i + 1;
+          if (tokens[valIdx].toLowerCase() === "oct") valIdx++;
+          bw = parseFloat(tokens[valIdx]);
+          i = valIdx;
         }
+      }
+
+      // 3. Convert BW to Q
+      if (ftype === "PK" && bw !== null && !isNaN(bw)) {
+        const w0 = (2 * Math.PI * freq) / sampleRate;
+        const qVal = 1 / (2 * Math.sinh((Math.LN2 / 2) * bw * w0 / Math.sin(w0)));
+        q = Math.max(0.01, Math.min(1000, qVal));
       }
 
       if (freq !== null && !isNaN(freq) && gain !== null && !isNaN(gain)) {
@@ -324,6 +386,7 @@ export function parseParametricEq(rawText, defaultName = "imported_peq") {
           gain: Number(gain),
           q: q !== null && !isNaN(q) ? Number(q) : 1.0,
           enabled: state === "ON",
+          channel,
         });
       }
       continue;
@@ -355,6 +418,7 @@ export function parseParametricEq(rawText, defaultName = "imported_peq") {
             gain: Number(cGain),
             q: Number(cQ),
             enabled: true,
+            channel,
           });
         }
       } catch (err) {
@@ -363,16 +427,42 @@ export function parseParametricEq(rawText, defaultName = "imported_peq") {
     }
   }
 
-  if (!bands.length) {
-    throw new Error("No valid parametric EQ filters found in input.");
+  // 4. Handle stereo channels
+  const finalBands = [];
+  const leftBands = bands.filter(b => b.channel === "left");
+  const rightBands = bands.filter(b => b.channel === "right");
+  const allBands = bands.filter(b => b.channel === "all");
+
+  if (leftBands.length > 0 || rightBands.length > 0) {
+    hasStereo = true;
+    finalBands.push(...allBands);
+    finalBands.push(...(leftBands.length > 0 ? leftBands : rightBands));
+  } else {
+    finalBands.push(...allBands);
   }
 
-  return {
+  if (hasStereo) {
+    warnings.push("Mixed channel configuration detected. Outputting as unified stereo profile.");
+  }
+
+  if (target_curve.length > 0 && finalBands.length > 0) {
+    warnings.push("Mixed Parametric and GraphicEQ detected. GraphicEQ will be ignored in some renderers.");
+  }
+
+  if (!finalBands.length && !target_curve.length) {
+    throw new Error("No valid parametric EQ filters or GraphicEQ found in input.");
+  }
+
+  const result = {
     name,
     description,
     preamp,
-    bands,
+    bands: finalBands,
   };
+  if (warnings.length > 0) result.warnings = warnings;
+  if (target_curve.length > 0) result.target_curve = target_curve;
+
+  return result;
 }
 
 /**
