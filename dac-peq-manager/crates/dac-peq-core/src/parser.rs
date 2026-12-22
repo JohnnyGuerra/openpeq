@@ -1,3 +1,4 @@
+use crate::biquad::{generate_log_frequencies, warp_freq, WarpedBand};
 use crate::error::{DacError, Result};
 use crate::models::{BiquadBand, FilterType, PeqPreset};
 use serde::{Deserialize, Serialize};
@@ -30,6 +31,10 @@ pub struct ParsedPreset {
     pub preamp: f64,
     pub bands: Vec<BiquadBand>,
     pub source_format: PresetFormat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_curve: Option<Vec<(f64, f64)>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 impl ParsedPreset {
@@ -82,13 +87,101 @@ pub fn parse_preset_permissive(text: &str) -> Result<ParsedPreset> {
 
 fn looks_like_apo(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    lower.contains("filter") || lower.contains("preamp:")
+    lower.contains("filter")
+        || lower.contains("preamp:")
+        || lower.contains("graphiceq:")
+        || lower.contains("channel:")
 }
 
+/// Per-channel section state for Equalizer APO `Channel:` blocks.
+#[derive(Default)]
+struct ApoSection {
+    filters: Vec<BiquadBand>,
+    graphic: Vec<(f64, f64)>,
+    preamp: Option<f64>,
+}
+
+/// Parse semicolon-separated "freq gain" pairs (e.g. `20 -5.5; 25 -5.2`).
+/// Shared by the standalone `GraphicEQ:` format and inline APO `GraphicEQ:` lines.
+pub fn parse_graphiceq_points(payload: &str) -> Vec<(f64, f64)> {
+    let mut points = Vec::new();
+    // Chunks are separated by semicolons: "20 -5.5; 25 -5.2; ..."
+    for chunk in payload.split(';') {
+        let trimmed = chunk.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        if parts.len() >= 2 {
+            if let (Ok(f), Ok(g)) = (parts[0].parse::<f64>(), parts[1].parse::<f64>()) {
+                if (20.0..=22000.0).contains(&f) {
+                    points.push((f, g));
+                }
+            }
+        }
+    }
+    points
+}
+
+/// Log-frequency linear interpolation of a sorted set of (freq, gain) points.
+fn interp_graphic_points(points: &[(f64, f64)], f: f64) -> f64 {
+    if points.is_empty() {
+        return 0.0;
+    }
+    if f <= points[0].0 {
+        return points[0].1;
+    }
+    if let Some(last) = points.last() {
+        if f >= last.0 {
+            return last.1;
+        }
+    }
+    for w in points.windows(2) {
+        let (f0, g0) = w[0];
+        let (f1, g1) = w[1];
+        if f >= f0 && f <= f1 {
+            if f1 > f0 && f0 > 0.0 {
+                let t = (f.ln() - f0.ln()) / (f1.ln() - f0.ln());
+                return g0 + t * (g1 - g0);
+            }
+            return g0;
+        }
+    }
+    points.last().map(|p| p.1).unwrap_or(0.0)
+}
+
+const RESERVED_TITLE_PREFIXES: [&str; 13] = [
+    "Preset:",
+    "Name:",
+    "Profile:",
+    "Description:",
+    "Keep ",
+    "Starting ",
+    "End ",
+    "Added ",
+    "Correction",
+    "Preference",
+    "Manual",
+    "None",
+    "Left/right",
+];
+
 pub fn parse_equalizer_apo(text: &str) -> Result<ParsedPreset> {
+    let text = text.trim_start_matches('\u{feff}');
+
     let mut preamp = 0.0;
-    let mut bands = Vec::new();
     let mut name = "EqualizerAPO Import".to_string();
+    let mut sample_rate = 48000.0;
+    let mut header_seen = false;
+    let mut pending_title = false;
+
+    let mut all_sec = ApoSection::default();
+    let mut left_sec = ApoSection::default();
+    let mut right_sec = ApoSection::default();
+    // 0 = all, 1 = left, 2 = right
+    let mut channel = 0u8;
+    let mut stereo = false;
+    let mut warnings: Vec<String> = Vec::new();
 
     for line in text.lines() {
         let trimmed = line.trim();
@@ -98,17 +191,72 @@ pub fn parse_equalizer_apo(text: &str) -> Result<ParsedPreset> {
 
         // Check for preset name in comments
         if trimmed.starts_with('#') || trimmed.starts_with(';') {
-            let comment = trimmed.trim_start_matches(['#', ';', ' ']);
-            if let Some(stripped) = comment.strip_prefix("Preset:") {
+            let comment = trimmed.trim_start_matches(['#', ';', ' ']).trim();
+            let lower = comment.to_ascii_lowercase();
+
+            // Unveil EQ / EQ Unlocked header: "# Unveil EQ - 48000 Hz"
+            if !header_seen {
+                let rest = lower
+                    .strip_prefix("unveil eq -")
+                    .or_else(|| lower.strip_prefix("eq unlocked -"));
+                if let Some(rest) = rest {
+                    header_seen = true;
+                    let mut rate = 48000.0;
+                    for tok in rest.split_whitespace() {
+                        let cleaned = tok
+                            .trim_end_matches(',')
+                            .trim_end_matches('.')
+                            .trim_end_matches("hz")
+                            .trim_end_matches("Hz");
+                        if let Ok(v) = cleaned.parse::<f64>() {
+                            rate = v;
+                            break;
+                        }
+                    }
+                    sample_rate = rate.clamp(40000.0, 384000.0);
+                    pending_title = true;
+                    continue;
+                }
+            }
+
+            if let Some(stripped) = comment
+                .strip_prefix("Preset:")
+                .or_else(|| comment.strip_prefix("Name:"))
+                .or_else(|| comment.strip_prefix("Profile:"))
+            {
                 name = stripped.trim().to_string();
-            } else if let Some(stripped) = comment.strip_prefix("Name:") {
-                name = stripped.trim().to_string();
+                pending_title = false;
+            } else if pending_title {
+                // The next non-empty comment line may be a plain preset title.
+                let is_reserved = RESERVED_TITLE_PREFIXES
+                    .iter()
+                    .any(|p| lower.starts_with(&p.to_ascii_lowercase()));
+                if !is_reserved && !comment.is_empty() {
+                    name = comment.to_string();
+                }
+                pending_title = false;
+            }
+            continue;
+        }
+
+        let lower = trimmed.to_ascii_lowercase();
+
+        // Channel sections: Channel: all | L | R | L R | R L | Left | Right
+        if lower.starts_with("channel:") {
+            let rest = lower["channel:".len()..].trim();
+            if rest == "l" || rest == "left" || rest == "l r" || rest == "r l" {
+                channel = 1;
+                stereo = true;
+            } else if rest == "r" || rest == "right" {
+                channel = 2;
+                stereo = true;
+            } else {
+                channel = 0;
             }
             continue;
         }
 
         // Parse Preamp: Preamp: -3.5 dB
-        let lower = trimmed.to_ascii_lowercase();
         if lower.starts_with("preamp:") {
             let val_part = trimmed["preamp:".len()..].trim();
             let val_str = val_part
@@ -119,7 +267,26 @@ pub fn parse_equalizer_apo(text: &str) -> Result<ParsedPreset> {
                 .trim_end_matches("db");
             if let Ok(p) = val_str.parse::<f64>() {
                 preamp = p;
+                let sec = match channel {
+                    1 => &mut left_sec,
+                    2 => &mut right_sec,
+                    _ => &mut all_sec,
+                };
+                sec.preamp = Some(p);
             }
+            continue;
+        }
+
+        // Inline GraphicEQ: 20 -5.5; 25 -5.2; ...
+        if lower.starts_with("graphiceq:") {
+            let payload = trimmed["graphiceq:".len()..].trim();
+            let points = parse_graphiceq_points(payload);
+            let sec = match channel {
+                1 => &mut left_sec,
+                2 => &mut right_sec,
+                _ => &mut all_sec,
+            };
+            sec.graphic.extend(points);
             continue;
         }
 
@@ -127,13 +294,124 @@ pub fn parse_equalizer_apo(text: &str) -> Result<ParsedPreset> {
         // Filter 1: ON PK Fc 100 Hz Gain 3 dB Q 1.41
         // Filter: ON LSC Fc 80.0 Hz Gain +2.0 dB Q 0.71
         if lower.starts_with("filter") {
-            if let Some(band) = parse_apo_filter_line(trimmed) {
-                bands.push(band);
+            if let Some(band) = parse_apo_filter_line(trimmed, sample_rate) {
+                let sec = match channel {
+                    1 => &mut left_sec,
+                    2 => &mut right_sec,
+                    _ => &mut all_sec,
+                };
+                sec.filters.push(band);
             }
         }
     }
 
-    if bands.is_empty() && (preamp - 0.0).abs() < 1e-6 {
+    let has_graphic = !all_sec.graphic.is_empty()
+        || !left_sec.graphic.is_empty()
+        || !right_sec.graphic.is_empty();
+    let has_parametric = !all_sec.filters.is_empty()
+        || !left_sec.filters.is_empty()
+        || !right_sec.filters.is_empty();
+    let has_stereo = stereo
+        || !left_sec.filters.is_empty()
+        || !right_sec.filters.is_empty()
+        || !left_sec.graphic.is_empty()
+        || !right_sec.graphic.is_empty();
+
+    let mut bands: Vec<BiquadBand> = Vec::new();
+    let mut target_curve: Option<Vec<(f64, f64)>> = None;
+
+    if has_stereo || (has_graphic && has_parametric) {
+        // Flatten everything into a 127-point mono target curve.
+        let freqs = generate_log_frequencies(20.0, 20000.0, 127);
+
+        let warped_all: Vec<WarpedBand> = all_sec
+            .filters
+            .iter()
+            .filter(|b| b.enabled)
+            .map(|b| WarpedBand::new(b.filter_type, b.freq, b.gain, b.q, sample_rate))
+            .collect();
+        let warped_left: Vec<WarpedBand> = left_sec
+            .filters
+            .iter()
+            .filter(|b| b.enabled)
+            .map(|b| WarpedBand::new(b.filter_type, b.freq, b.gain, b.q, sample_rate))
+            .collect();
+        let warped_right: Vec<WarpedBand> = right_sec
+            .filters
+            .iter()
+            .filter(|b| b.enabled)
+            .map(|b| WarpedBand::new(b.filter_type, b.freq, b.gain, b.q, sample_rate))
+            .collect();
+
+        let eval_curve = |graphic: &[(f64, f64)], warped: &[WarpedBand], offset: f64| -> Vec<f64> {
+            freqs
+                .iter()
+                .map(|&f| {
+                    let mut db = offset + interp_graphic_points(graphic, f);
+                    for wb in warped {
+                        db += wb.db_at_warped(warp_freq(f, sample_rate));
+                    }
+                    db
+                })
+                .collect()
+        };
+
+        let all_db = eval_curve(&all_sec.graphic, &warped_all, 0.0);
+        let left_db = eval_curve(
+            &left_sec.graphic,
+            &warped_left,
+            left_sec.preamp.unwrap_or(preamp),
+        );
+        let right_db = eval_curve(
+            &right_sec.graphic,
+            &warped_right,
+            right_sec.preamp.unwrap_or(preamp),
+        );
+
+        let mono: Vec<f64> = if has_stereo {
+            all_db
+                .iter()
+                .zip(left_db.iter().zip(right_db.iter()))
+                .map(|(a, (l, r))| a + 0.5 * (l + r))
+                .collect()
+        } else {
+            all_db
+        };
+        target_curve = Some(freqs.into_iter().zip(mono).collect());
+
+        if has_stereo {
+            warnings.push(
+                "Stereo Channel: L/R EQ detected; averaged L/R into a mono target curve and kept L+shared bands."
+                    .to_string(),
+            );
+        }
+        if has_graphic && has_parametric {
+            warnings.push(
+                "Combined GraphicEQ and parametric filters flattened into a 127-point target curve."
+                    .to_string(),
+            );
+        }
+
+        // Populate bands from `all` + `left` (or `right` if `left` is empty),
+        // never duplicating L+R bands.
+        bands.extend(all_sec.filters.iter().cloned());
+        let extra = if !left_sec.filters.is_empty() {
+            &left_sec.filters
+        } else {
+            &right_sec.filters
+        };
+        bands.extend(extra.iter().cloned());
+    } else {
+        bands.extend(all_sec.filters.iter().cloned());
+        if has_graphic {
+            // Graphic-only APO section: expose the points as peaking bands.
+            for (f, g) in all_sec.graphic.iter() {
+                bands.push(BiquadBand::new(FilterType::Peaking, *f, *g, 1.414));
+            }
+        }
+    }
+
+    if bands.is_empty() && target_curve.is_none() && preamp.abs() < 1e-6 {
         return Err(DacError::Parse(
             "EqualizerAPO text contained no valid filters or preamp".to_string(),
         ));
@@ -148,10 +426,12 @@ pub fn parse_equalizer_apo(text: &str) -> Result<ParsedPreset> {
         preamp,
         bands,
         source_format: PresetFormat::EqualizerApo,
+        target_curve,
+        warnings,
     })
 }
 
-fn parse_apo_filter_line(line: &str) -> Option<BiquadBand> {
+pub fn parse_apo_filter_line(line: &str, sample_rate: f64) -> Option<BiquadBand> {
     // Split after ':'
     let payload = if let Some(idx) = line.find(':') {
         line[idx + 1..].trim()
@@ -186,7 +466,7 @@ fn parse_apo_filter_line(line: &str) -> Option<BiquadBand> {
         }
 
         match upper.as_str() {
-            "PK" | "PEAK" | "PEAKING" => {
+            "PK" | "PEAK" | "PEAKING" | "PEQ" => {
                 filter_type = FilterType::Peaking;
                 i += 1;
                 continue;
@@ -232,13 +512,42 @@ fn parse_apo_filter_line(line: &str) -> Option<BiquadBand> {
                     continue;
                 }
             }
-            "Q" | "BW" => {
+            "Q" => {
                 if i + 1 < tokens.len() {
                     if let Ok(parsed_q) = tokens[i + 1].parse::<f64>() {
                         q = parsed_q;
                     }
                     i += 2;
                     continue;
+                }
+            }
+            "BW" => {
+                // BW [Oct] <val> — convert bandwidth to Q for peaking filters.
+                if i + 1 < tokens.len() {
+                    let mut j = i + 1;
+                    if tokens[j].eq_ignore_ascii_case("oct") {
+                        j += 1;
+                    }
+                    if j < tokens.len() {
+                        let bw_str = tokens[j]
+                            .trim_end_matches("Hz")
+                            .trim_end_matches("hz");
+                        if let Ok(bw) = bw_str.parse::<f64>() {
+                            if filter_type == FilterType::Peaking && bw > 0.0 {
+                                let w0 = 2.0 * std::f64::consts::PI * freq / sample_rate;
+                                let s = w0.sin();
+                                if s.abs() > 1e-12 {
+                                    let q_val = 1.0
+                                        / (2.0
+                                            * ((std::f64::consts::LN_2 / 2.0) * bw * w0 / s)
+                                                .sinh());
+                                    q = q_val.clamp(0.01, 1000.0);
+                                }
+                            }
+                        }
+                        i = j + 1;
+                        continue;
+                    }
                 }
             }
             _ => {}
@@ -263,21 +572,11 @@ pub fn parse_graphiceq(text: &str) -> Result<ParsedPreset> {
         text.trim_start_matches("graphiceq").trim_start_matches("GraphicEQ").trim()
     };
 
+    let points = parse_graphiceq_points(payload);
+
     let mut bands = Vec::new();
-    // Chunks are separated by semicolons: "20 -5.5; 25 -5.2; ..."
-    for chunk in payload.split(';') {
-        let trimmed = chunk.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let parts: Vec<&str> = trimmed.split_whitespace().collect();
-        if parts.len() >= 2 {
-            if let (Ok(f), Ok(g)) = (parts[0].parse::<f64>(), parts[1].parse::<f64>()) {
-                if (20.0..=22000.0).contains(&f) {
-                    bands.push(BiquadBand::new(FilterType::Peaking, f, g, 1.414));
-                }
-            }
-        }
+    for (f, g) in &points {
+        bands.push(BiquadBand::new(FilterType::Peaking, *f, *g, 1.414));
     }
 
     if bands.is_empty() {
@@ -295,6 +594,8 @@ pub fn parse_graphiceq(text: &str) -> Result<ParsedPreset> {
         preamp: 0.0,
         bands,
         source_format: PresetFormat::AutoEqGraphicEq,
+        target_curve: Some(points),
+        warnings: Vec::new(),
     })
 }
 
@@ -342,6 +643,8 @@ pub fn parse_poweramp_string(text: &str) -> Result<ParsedPreset> {
         preamp,
         bands,
         source_format: PresetFormat::PowerampGraphic,
+        target_curve: None,
+        warnings: Vec::new(),
     })
 }
 
@@ -462,6 +765,8 @@ fn try_parse_poweramp_json(val: &Value) -> Option<ParsedPreset> {
         preamp,
         bands,
         source_format: PresetFormat::PowerampParametric,
+        target_curve: None,
+        warnings: Vec::new(),
     })
 }
 
@@ -521,6 +826,8 @@ fn try_parse_wavelet_json(val: &Value) -> Option<ParsedPreset> {
         preamp,
         bands,
         source_format: PresetFormat::Wavelet,
+        target_curve: None,
+        warnings: Vec::new(),
     })
 }
 
@@ -561,6 +868,8 @@ fn try_parse_poweramp_graphic_json(val: &Value) -> Option<ParsedPreset> {
         preamp,
         bands,
         source_format: PresetFormat::PowerampGraphic,
+        target_curve: None,
+        warnings: Vec::new(),
     })
 }
 
