@@ -7,6 +7,81 @@
  * via `tests/test_cross_engine_parity.py`.
  */
 
+export const DB_PER_LN = 10.0 / Math.LN10;
+
+export function warpFreq(f, fs = 48000.0) {
+  if (f <= 0.0 || fs <= 0.0) return 0.0;
+  if (f >= fs * 0.5) return Infinity;
+  const t = Math.tan((Math.PI * f) / fs);
+  return t * t;
+}
+
+function warpedBandParams(type, freq, gainDb, q, fs) {
+  const safeFs = Number.isFinite(fs) && fs > 0 ? fs : 48000.0;
+  const freqClamped = Math.max(10.0, Math.min(Number(freq), safeFs * 0.499));
+  const qClamped = Math.max(0.01, Number(q));
+  const ftype = String(type || "PK").toUpperCase().replace(/[- ]/g, "_");
+  let direction = 2;
+  if (ftype === "PK" || ftype === "PEAK" || ftype === "PEAKING" || ftype === "PEQ") {
+    direction = 0;
+  } else if (ftype === "LSQ" || ftype === "LOW_SHELF" || ftype === "LOWSHELF" || ftype === "LS" || ftype === "LSC") {
+    direction = 1;
+  } else if (ftype === "HSQ" || ftype === "HIGH_SHELF" || ftype === "HIGHSHELF" || ftype === "HS" || ftype === "HSC") {
+    direction = -1;
+  }
+  const center = warpFreq(freqClamped, safeFs);
+  const invCenter = center > 0 && Number.isFinite(center) ? 1.0 / center : 0.0;
+  const gain = Number(gainDb);
+  const a = Math.pow(10.0, gain / 20.0);
+  const v = 1.0 / (qClamped * qClamped);
+  const va = v * a;
+  const via = v / a;
+  const root = Math.sqrt(a);
+  const b = (v - 2.0) * root;
+  return { direction, center, invCenter, a, va, via, b, gain, halfGain: gain * 0.5 };
+}
+
+function warpedBandDb(p, x) {
+  if (p.direction === 2 || p.gain === 0.0) return 0.0;
+  if (x <= 0.0) return p.direction === 1 ? p.gain : 0.0;
+  if (!Number.isFinite(x)) return p.direction === -1 ? p.gain : 0.0;
+  const y = x * p.invCenter;
+  if (p.direction === 0) {
+    const d1 = 1.0 - y;
+    const c = d1 * d1;
+    const n = c + p.va * y;
+    const m = c + p.via * y;
+    if (m <= 0.0 || n <= 0.0) return 0.0;
+    return DB_PER_LN * Math.log(n / m);
+  }
+  const y2 = y * y;
+  const t = p.b * y;
+  const n = y2 + t + p.a;
+  const m = p.a * y2 + t + 1.0;
+  if (m <= 0.0 || n <= 0.0) return 0.0;
+  return p.halfGain + p.direction * DB_PER_LN * Math.log(n / m);
+}
+
+function warpedBandTurningPoints(p) {
+  if (p.direction === 2 || p.gain === 0.0) return [];
+  const out = [];
+  if (p.direction === 0) {
+    if (Number.isFinite(p.center) && p.center > 0) {
+      out.push(p.center / (1.0 + p.center));
+    }
+  } else if (p.b < 0.0) {
+    const c = -(1.0 + p.a) / p.b;
+    if (c >= 1.0) {
+      const r = c + Math.sqrt(c * c - 1.0);
+      const x1 = p.center / r;
+      const x2 = p.center * r;
+      if (Number.isFinite(x1) && x1 > 0) out.push(x1 / (1.0 + x1));
+      if (Number.isFinite(x2) && x2 > 0) out.push(x2 / (1.0 + x2));
+    }
+  }
+  return out;
+}
+
 export function calculateRBJCoeffs(type, freq, gainDb, q, fs = 48000.0) {
   const ftype = String(type || "PK").toUpperCase().replace(/[- ]/g, "_");
   const f = Math.max(10.0, Math.min(Number(freq), fs * 0.499));
@@ -56,10 +131,26 @@ export function calculateRBJCoeffs(type, freq, gainDb, q, fs = 48000.0) {
     b2: b2 / a0,
     a1: a1 / a0,
     a2: a2 / a0,
+    freq: f,
+    gain_db: Number(gainDb),
+    q: Q,
+    fs,
+    type: ftype,
   };
 }
 
 export function evaluateBiquadAt(coeffs, freq, fs = 48000.0) {
+  if (
+    coeffs &&
+    typeof coeffs.freq === "number" &&
+    typeof coeffs.gain_db === "number" &&
+    typeof coeffs.q === "number" &&
+    typeof coeffs.type === "string"
+  ) {
+    const sampleRate = typeof coeffs.fs === "number" ? coeffs.fs : fs;
+    const p = warpedBandParams(coeffs.type, coeffs.freq, coeffs.gain_db, coeffs.q, sampleRate);
+    return warpedBandDb(p, warpFreq(freq, sampleRate));
+  }
   const w = (2.0 * Math.PI * freq) / fs;
   const cosW = Math.cos(w);
   const sinW = Math.sin(w);
@@ -99,10 +190,64 @@ export function generateLogFrequencies(points = 127, fMin = 20.0, fMax = 20000.0
 }
 
 export function calculatePeakCompositeGain(bands, points = 500, fs = 48000.0) {
+  void points;
   if (!bands || bands.length === 0) return 0.0;
-  const frequencies = generateLogFrequencies(points, 20.0, 20000.0);
-  const responses = computeCompositeCurve(bands, 0.0, frequencies, fs);
-  return Math.max(...responses);
+  const warped = [];
+  for (const b of bands) {
+    if (b.enabled === false) continue;
+    const g = Number(b.gain ?? 0.0);
+    if (Math.abs(g) <= 0.0) continue;
+    const p = warpedBandParams(b.type, b.freq, g, b.q, fs);
+    if (p.direction !== 2) warped.push(p);
+  }
+  if (warped.length === 0) return 0.0;
+
+  const safeFs = Number.isFinite(fs) && fs > 0 ? fs : 48000.0;
+  const toU = (x) => (Number.isFinite(x) ? x / (1.0 + x) : 1.0);
+  const uLo = toU(warpFreq(20.0, safeFs));
+  const uHi = toU(warpFreq(Math.min(20000.0, safeFs * 0.499), safeFs));
+
+  const edges = [uLo, uHi];
+  for (const p of warped) {
+    for (const u of warpedBandTurningPoints(p)) {
+      if (u > uLo && u < uHi) edges.push(u);
+    }
+  }
+  edges.sort((a, b) => a - b);
+  const deduped = [];
+  for (const e of edges) {
+    if (deduped.length === 0 || Math.abs(e - deduped[deduped.length - 1]) > 1e-15) {
+      deduped.push(e);
+    }
+  }
+
+  let bestPeak = -Infinity;
+  function visit(lo, hi, depth) {
+    const xLo = lo >= 1.0 ? Infinity : lo / (1.0 - lo);
+    const xHi = hi >= 1.0 ? Infinity : hi / (1.0 - hi);
+    let leftSum = 0.0;
+    let rightSum = 0.0;
+    let bound = 0.0;
+    for (const p of warped) {
+      const a = warpedBandDb(p, xLo);
+      const b = warpedBandDb(p, xHi);
+      leftSum += a;
+      rightSum += b;
+      bound += a >= b ? a : b;
+    }
+    if (leftSum > bestPeak) bestPeak = leftSum;
+    if (rightSum > bestPeak) bestPeak = rightSum;
+    if (bound <= bestPeak + 1e-4 || depth >= 40 || hi - lo <= 1e-13) return;
+    const mid = 0.5 * (lo + hi);
+    if (mid === lo || mid === hi) return;
+    visit(lo, mid, depth + 1);
+    visit(mid, hi, depth + 1);
+  }
+
+  for (let i = 0; i < deduped.length - 1; i++) {
+    visit(deduped[i], deduped[i + 1], 0);
+  }
+  return Number.isFinite(bestPeak) ? bestPeak : 0.0;
 }
 
 export function calculateRecommendedPreamp(bands, headroom = 0.5, fs = 48000.0) {

@@ -1,6 +1,178 @@
-use std::f64::consts::PI;
+use std::f64::consts::{LN_10, PI};
 
 use crate::models::{BiquadBand, FilterType};
+
+/// Conversion factor from natural log of power ratio (or magnitude squared) to dB: 10 / ln(10).
+pub const DB_PER_LN: f64 = 10.0 / LN_10;
+
+/// Squared bilinear frequency warp: x = tan^2(pi * f / fs).
+/// Evaluates biquad magnitudes without catastrophic low-bass cancellation at 192/384 kHz.
+pub fn warp_freq(f: f64, fs: f64) -> f64 {
+    if f <= 0.0 || fs <= 0.0 {
+        0.0
+    } else if f >= fs * 0.5 {
+        f64::INFINITY
+    } else {
+        (PI * f / fs).tan().powi(2)
+    }
+}
+
+/// Precomputed warped-bilinear biquad parameters for stable magnitude, Jacobian,
+/// and exact turning-point evaluation (concept adapted from EduardR02/unveil-eq, MIT).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WarpedBand {
+    pub center: f64,
+    pub inv_center: f64,
+    pub a: f64,
+    pub v: f64,
+    pub va: f64,
+    pub via: f64,
+    pub b: f64,
+    pub shelf_q: f64,
+    /// 0 = Peaking, 1 = LowShelf, -1 = HighShelf, 2 = Bypass
+    pub direction: i8,
+    pub gain: f64,
+    pub half_gain: f64,
+}
+
+impl WarpedBand {
+    pub fn new(filter_type: FilterType, freq: f64, gain_db: f64, q: f64, fs: f64) -> Self {
+        let safe_fs = if fs.is_finite() && fs > 0.0 { fs } else { 48000.0 };
+        let freq_clamped = freq.clamp(10.0, safe_fs * 0.499);
+        let q_clamped = q.max(0.01);
+        let center = warp_freq(freq_clamped, safe_fs);
+        let inv_center = if center > 0.0 && center.is_finite() {
+            1.0 / center
+        } else {
+            0.0
+        };
+        let direction = match filter_type {
+            FilterType::Peaking => 0,
+            FilterType::LowShelf => 1,
+            FilterType::HighShelf => -1,
+            FilterType::Bypass => 2,
+        };
+        let a = 10.0f64.powf(gain_db / 20.0);
+        let v = 1.0 / (q_clamped * q_clamped);
+        let va = v * a;
+        let via = v / a;
+        let root = a.sqrt();
+        let b = (v - 2.0) * root;
+        let shelf_q = (direction as f64) * 2.0 * DB_PER_LN * v * root;
+
+        Self {
+            center,
+            inv_center,
+            a,
+            v,
+            va,
+            via,
+            b,
+            shelf_q,
+            direction,
+            gain: gain_db,
+            half_gain: gain_db * 0.5,
+        }
+    }
+
+    /// Evaluate exact magnitude response in dB at squared warped frequency x.
+    pub fn db_at_warped(&self, x: f64) -> f64 {
+        if self.direction == 2 || self.gain == 0.0 {
+            return 0.0;
+        }
+        if x <= 0.0 {
+            return if self.direction == 1 { self.gain } else { 0.0 };
+        }
+        if x.is_infinite() {
+            return if self.direction == -1 { self.gain } else { 0.0 };
+        }
+        let y = x * self.inv_center;
+        if self.direction == 0 {
+            let d1 = 1.0 - y;
+            let c = d1 * d1;
+            let n = c + self.va * y;
+            let m = c + self.via * y;
+            if m <= 0.0 || n <= 0.0 {
+                return 0.0;
+            }
+            DB_PER_LN * (n / m).ln()
+        } else {
+            let y2 = y * y;
+            let t = self.b * y;
+            let n = y2 + t + self.a;
+            let m = self.a * y2 + t + 1.0;
+            if m <= 0.0 || n <= 0.0 {
+                return 0.0;
+            }
+            self.half_gain + (self.direction as f64) * DB_PER_LN * (n / m).ln()
+        }
+    }
+
+    /// Evaluate exact dB magnitude and analytic Jacobian `[d_db/d_gain, d_db/d_ln_tan, d_db/d_ln_q]`,
+    /// where `ln_tan = ln(tan(pi * fc / fs)) = 0.5 * ln(center)`.
+    pub fn db_and_jacobian(&self, x: f64) -> (f64, [f64; 3]) {
+        if self.direction == 2 || x <= 0.0 || x.is_infinite() {
+            return (self.db_at_warped(x), [0.0, 0.0, 0.0]);
+        }
+        let y = x * self.inv_center;
+        if self.direction == 0 {
+            let d1 = 1.0 - y;
+            let c = d1 * d1;
+            let n = c + self.va * y;
+            let m = c + self.via * y;
+            if m <= 0.0 || n <= 0.0 {
+                return (0.0, [0.0, 0.0, 0.0]);
+            }
+            let inv_n = 1.0 / n;
+            let inv_m = 1.0 / m;
+            let u = self.va * y * inv_n;
+            let w = self.via * y * inv_m;
+            let j0 = 0.5 * (u + w);
+            let j1 = 2.0 * DB_PER_LN * (1.0 - y * y) * (inv_n - inv_m);
+            let j2 = 2.0 * DB_PER_LN * (w - u);
+            (DB_PER_LN * (n / m).ln(), [j0, j1, j2])
+        } else {
+            let y2 = y * y;
+            let t = self.b * y;
+            let n = y2 + t + self.a;
+            let m = self.a * y2 + t + 1.0;
+            if m <= 0.0 || n <= 0.0 {
+                return (0.0, [0.0, 0.0, 0.0]);
+            }
+            let inv_n = 1.0 / n;
+            let inv_m = 1.0 / m;
+            let u = (self.a + 0.5 * t) * inv_n;
+            let w = (1.0 + 0.5 * t) * inv_m;
+            let dir = self.direction as f64;
+            let j0 = 0.5 + dir * (0.5 * (u + w) - 0.5);
+            let j1 = dir * 2.0 * DB_PER_LN * (u - w);
+            let j2 = self.shelf_q * y * (inv_m - inv_n);
+            (self.half_gain + dir * DB_PER_LN * (n / m).ln(), [j0, j1, j2])
+        }
+    }
+
+    /// Push all stationary points mapped to `u = x / (1 + x)` in `[0, 1]`.
+    pub fn turning_points(&self, edges: &mut Vec<f64>) {
+        if self.direction == 2 || self.gain == 0.0 {
+            return;
+        }
+        let push_u = |x: f64, out: &mut Vec<f64>| {
+            if x.is_finite() && x > 0.0 {
+                out.push(x / (1.0 + x));
+            }
+        };
+        if self.direction == 0 {
+            push_u(self.center, edges);
+        } else if self.b < 0.0 {
+            let c = -(1.0 + self.a) / self.b;
+            if c >= 1.0 {
+                let r = c + (c * c - 1.0).sqrt();
+                push_u(self.center / r, edges);
+                push_u(self.center * r, edges);
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BiquadCoeffs {
@@ -17,33 +189,10 @@ pub struct BiquadCoeffs {
 }
 
 impl BiquadCoeffs {
-    /// Compute magnitude response in dB at frequency f (Hz).
+    /// Compute magnitude response in dB at frequency f (Hz) via warped-bilinear form.
     pub fn response_at(&self, f: f64) -> f64 {
-        let w = 2.0 * PI * f / self.fs;
-        let cos_w = w.cos();
-        let sin_w = w.sin();
-        let cos_2w = (2.0 * w).cos();
-        let sin_2w = (2.0 * w).sin();
-
-        let num_re = self.b0 + self.b1 * cos_w + self.b2 * cos_2w;
-        let num_im = -self.b1 * sin_w - self.b2 * sin_2w;
-
-        let den_re = 1.0 + self.a1 * cos_w + self.a2 * cos_2w;
-        let den_im = -self.a1 * sin_w - self.a2 * sin_2w;
-
-        let num_mag2 = num_re * num_re + num_im * num_im;
-        let den_mag2 = den_re * den_re + den_im * den_im;
-
-        if den_mag2 <= 1e-12 {
-            return 0.0;
-        }
-
-        let mag2 = num_mag2 / den_mag2;
-        if mag2 <= 1e-12 {
-            return -120.0;
-        }
-
-        10.0 * mag2.log10()
+        let band = WarpedBand::new(self.filter_type, self.freq, self.gain_db, self.q, self.fs);
+        band.db_at_warped(warp_freq(f, self.fs))
     }
 }
 
@@ -157,14 +306,82 @@ pub fn generate_log_frequencies(f_min: f64, f_max: f64, points: usize) -> Vec<f6
         .collect()
 }
 
-/// Compute the maximum composite filter gain in dB across 20 Hz - 20 kHz (without preamp).
-pub fn calculate_peak_composite_gain(bands: &[BiquadBand], fs: f64, points: usize) -> f64 {
-    if bands.is_empty() {
+/// Compute the exact continuous maximum composite filter gain in dB across 20 Hz - 20 kHz
+/// (without preamp) using interval branch-and-bound split at every band's turning points.
+pub fn calculate_exact_peak_composite_gain(bands: &[BiquadBand], fs: f64) -> f64 {
+    let warped: Vec<WarpedBand> = bands
+        .iter()
+        .filter(|b| b.enabled && b.filter_type != FilterType::Bypass && b.gain.abs() > 0.0)
+        .map(|b| WarpedBand::new(b.filter_type, b.freq, b.gain, b.q, fs))
+        .collect();
+    if warped.is_empty() {
         return 0.0;
     }
-    let freqs = generate_log_frequencies(20.0, 20000.0, points);
-    let curve = compute_composite_response(bands, 0.0, &freqs, fs);
-    curve.into_iter().fold(f64::NEG_INFINITY, f64::max)
+
+    let safe_fs = if fs.is_finite() && fs > 0.0 { fs } else { 48000.0 };
+    let to_u = |x: f64| if x.is_infinite() { 1.0 } else { x / (1.0 + x) };
+    let u_lo = to_u(warp_freq(20.0, safe_fs));
+    let u_hi = to_u(warp_freq(20000.0_f64.min(safe_fs * 0.499), safe_fs));
+
+    let mut edges = vec![u_lo, u_hi];
+    let mut tp = Vec::new();
+    for band in &warped {
+        tp.clear();
+        band.turning_points(&mut tp);
+        for &u in &tp {
+            if u > u_lo && u < u_hi {
+                edges.push(u);
+            }
+        }
+    }
+    edges.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    edges.dedup_by(|a, b| (*a - *b).abs() <= 1e-15);
+
+    fn visit(warped: &[WarpedBand], lo: f64, hi: f64, depth: u32, best_peak: &mut f64) {
+        let x_lo = if lo >= 1.0 { f64::INFINITY } else { lo / (1.0 - lo) };
+        let x_hi = if hi >= 1.0 { f64::INFINITY } else { hi / (1.0 - hi) };
+        let mut left_sum = 0.0;
+        let mut right_sum = 0.0;
+        let mut bound = 0.0;
+        for band in warped {
+            let a = band.db_at_warped(x_lo);
+            let b = band.db_at_warped(x_hi);
+            left_sum += a;
+            right_sum += b;
+            bound += a.max(b);
+        }
+        if left_sum > *best_peak {
+            *best_peak = left_sum;
+        }
+        if right_sum > *best_peak {
+            *best_peak = right_sum;
+        }
+        if bound <= *best_peak + 1e-4 || depth >= 40 || (hi - lo) <= 1e-13 {
+            return;
+        }
+        let mid = 0.5 * (lo + hi);
+        if mid == lo || mid == hi {
+            return;
+        }
+        visit(warped, lo, mid, depth + 1, best_peak);
+        visit(warped, mid, hi, depth + 1, best_peak);
+    }
+
+    let mut best_peak = f64::NEG_INFINITY;
+    for pair in edges.windows(2) {
+        visit(&warped, pair[0], pair[1], 0, &mut best_peak);
+    }
+    if best_peak.is_finite() {
+        best_peak
+    } else {
+        0.0
+    }
+}
+
+/// Compute the maximum composite filter gain in dB across 20 Hz - 20 kHz (without preamp).
+/// Delegates to exact interval branch-and-bound (`_points` retained for API compatibility).
+pub fn calculate_peak_composite_gain(bands: &[BiquadBand], fs: f64, _points: usize) -> f64 {
+    calculate_exact_peak_composite_gain(bands, fs)
 }
 
 /// Calculate recommended negative preamp (dB) to prevent inter-sample DAC clipping.
