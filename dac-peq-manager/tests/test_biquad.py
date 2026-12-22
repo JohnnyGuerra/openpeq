@@ -402,6 +402,36 @@ def test_decimate_bands_disabled_handling():
     assert 10000.0 in decimated_freqs
 
 
+def test_biquad_high_sample_rate_low_bass_stability():
+    """Verify warped-bilinear stability for very low bass at 384 kHz sample rate."""
+    ls = calculate_rbj_biquad("LSQ", freq=20.0, gain_db=4.0, q=0.71, fs=384000.0)
+    resp_20 = ls.response_at(20.0)
+    resp_10k = ls.response_at(10000.0)
+    assert math.isfinite(resp_20)
+    assert abs(resp_20 - 2.0) < 0.15
+    assert abs(resp_10k) < 0.1
+
+    pk = calculate_rbj_biquad("PK", freq=25.0, gain_db=3.0, q=1.41, fs=384000.0)
+    resp_25 = pk.response_at(25.0)
+    assert math.isfinite(resp_25)
+    assert abs(resp_25 - 3.0) < 0.05
+
+
+def test_exact_branch_and_bound_catches_narrow_off_grid_peak():
+    """Verify peak detection finds narrow off-grid peaks, ignores disabled bands, and catches shelf overshoot."""
+    # Narrow off-grid peak between grid points
+    bands = [{"type": "PK", "freq": 1337.17, "gain": 6.0, "q": 40.0, "enabled": True}]
+    assert abs(calculate_peak_composite_gain(bands, fs=48000.0) - 6.0) < 0.01
+
+    # Disabled band contributes nothing
+    disabled = [{"type": "PK", "freq": 1000.0, "gain": 6.0, "q": 1.0, "enabled": False}]
+    assert calculate_peak_composite_gain(disabled, fs=48000.0) == 0.0
+
+    # High-Q low shelf overshoots the nominal gain
+    shelf = [{"type": "LSQ", "freq": 100.0, "gain": 3.0, "q": 2.0, "enabled": True}]
+    assert calculate_peak_composite_gain(shelf, fs=48000.0) > 3.0
+
+
 
 
 
