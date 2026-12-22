@@ -1,103 +1,90 @@
-# Wave 2 Contract: Standalone Browser DSP Modules & Offline AutoEq Binary Packer
+# Wave 3 Contract: WASM v0.4.0 Bindings, Auditioning & AutoEq Client Integration, Attribution & Tests
 
-All modules are zero-dependency, MIT-attributed to `EduardR02/unveil-eq` concepts, and MUST be safe to import in Node.js (no top-level `window`, `document`, `AudioWorkletProcessor`, or `registerProcessor` access).
+Already committed on `HEAD`:
+- `dac-peq-core`: `calculate_exact_peak_composite_gain`, `optimize_bands_lm`, `fit_target_curve_with_options`, `apply_bidirectional_boost_slope_limit`, `FitOptions` (with `adaptive_treble_smoothing`, `max_boost_slope_db_per_oct`), `ParsedPreset` (with `target_curve: Option<Vec<(f64, f64)>>`, `warnings: Vec<String>`).
+- `web/modules/pink_wavetable.js`: `PINK_STRIDE`, `FFT`, `createPinkBandWavetable`, `pinkKnee`, `pinkRate`.
+- `web/modules/loudness_match.js`: `kWeightMagSq`, `computePassageSpectrum`, `computeKWeightedTrimDb`, `computeAdaptiveAbTrim`.
+- `web/modules/live_ring_worklet.js`: `createStereoBuffer`, `LiveRing`, registered processor `"openpeq-live-ring"`.
+- `web/modules/autoeq_binary.js`: `AUTOEQ_BIN_BINS`, `AUTOEQ_BIN_FREQS`, `parseAutoEqBinaryCatalog`, `getCurveFromBinaryCatalog`, `searchBinaryCatalog`.
+- `web/data/autoeq.bin` + `autoeq.txt` (6,033 SHA-256 verified profiles).
 
 ## Role Ownership (Zero Overlap)
 
 | Role | Combo | Owned Files |
 | --- | --- | --- |
-| `dsp_modules` | `army-coder` | `dac-peq-manager/web/modules/pink_wavetable.js`, `dac-peq-manager/web/modules/loudness_match.js` |
-| `ring_and_bin` | `army-helper` | `dac-peq-manager/web/modules/live_ring_worklet.js`, `dac-peq-manager/web/modules/autoeq_binary.js` |
-| `autoeq_packer` | `army-qa` | `dac-peq-manager/scripts/build_autoeq_bin.py` |
+| `wasm_bridge` | `army-coder` | `dac-peq-manager/crates/dac-peq-wasm/src/lib.rs`, `dac-peq-manager/web/modules/wasm_engine.js`, `dac-peq-manager/crates/dac-peq-core/tests/test_fitter.rs` |
+| `web_audition` | `army-qa` | `dac-peq-manager/web/modules/audio_audition.js`, `dac-peq-manager/web/modules/autoeq_client.js` |
+| `docs_and_qa` | `army-helper` | `dac-peq-manager/ATTRIBUTION.md`, `dac-peq-manager/tests/test_unveil_upgrades.py` |
 | `review` | `army-review` | READONLY |
 
-## Exact Export Signatures & Specs
+## Exact Signatures & Requirements
 
-### 1. `dac-peq-manager/web/modules/pink_wavetable.js`
-- `export const PINK_STRIDE = 32;`
-- `export class FFT`:
-  - `constructor(size)` (power of 2; allocates `this.size`, `this.real = new Float64Array(size)`, `this.imag = new Float64Array(size)`, precomputed bit-reversal and/or twiddle tables).
-  - `transform(inverse = false)` — in-place radix-2 Cooley-Tukey FFT; when `inverse === true`, divides `real` and `imag` by `size`.
-- `export function createPinkBandWavetable()`:
-  - Uses `edge = 2 ** (1 / 6)`, `q = 1 / (edge - 1 / edge)`, `limit = 1.2`, `stride = PINK_STRIDE (32)`, `cycles = 8192` (fast in Node/browser while dense in pitch; `size = 2 * cycles = 16384`).
-  - Deterministic xorshift32 PRNG (`seed = 0x37a36b19`, steps `seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5; phase = seed * Math.PI / 0x80000000`). Note: use `seed |= 0` so signed shift matches 32-bit int.
-  - Bins `low = Math.ceil(cycles / limit)` to `high = Math.floor(cycles * limit)`:
-    - `r = k / cycles`, `offset = q * (r - 1 / r)`, `t = Math.min(1, (limit - Math.max(r, 1 / r)) / 0.015)`, `amp = (t * t * (3 - 2 * t)) / Math.sqrt(k * (1 + 2 * offset * offset))`.
-    - Store at `idx = (k - cycles) & (size - 1)`: `real[idx] = amp * Math.cos(phase)`, `imag[idx] = amp * Math.sin(phase)`.
-  - Run `fft.transform(true)`.
-  - Interpolate complex envelope with cubic Catmull-Rom (`half = stride / 2 = 16` samples per envelope point) onto `out = new Float32Array(stride * cycles)` modulated by `cos(2*PI*p/stride)` and `-sin(2*PI*p/stride)`.
-  - Peak-normalize `out` so max `Math.abs(out[i]) === 1.0` (if `peak > 0`). Return `out`.
-- `export function pinkKnee(rate)`:
-  - Returns `rate / 1.2 - Math.min(20000, rate / 2)`.
-- `export function pinkRate(hz, rate, knee = pinkKnee(rate))`:
-  - Returns `((hz <= knee ? hz : (hz + knee) / 2) * PINK_STRIDE) / rate`.
+### 1. `dac-peq-wasm/src/lib.rs` & `web/modules/wasm_engine.js`
+- Keep ALL existing `#[wasm_bindgen]` exports untouched.
+- Bump `wasm_version()` to `"0.4.0"`.
+- Add `#[wasm_bindgen]` exports in `lib.rs`:
+  - `pub fn calculate_exact_peak_gain(bands_json: &str, fs: f64) -> std::result::Result<f64, JsValue>`
+  - `pub fn optimize_bands_lm_json(bands_json: &str, target_count: usize, fs: Option<f64>) -> std::result::Result<String, JsValue>` -> returns JSON `{ "bands": [...], "diff": { rms_db, max_diff_db, max_diff_freq, pinna_rms_db } }`
+  - `pub fn fit_target_curve_json(freqs: &[f64], target_db: &[f64], target_bands: usize, options_json: Option<String>) -> std::result::Result<String, JsValue>` -> returns JSON `{ "preset": PeqPreset, "diff": CurveDifference }`
+  - `pub fn parse_preset_detailed_json(input_text: &str) -> std::result::Result<String, JsValue>` -> returns serialized `ParsedPreset` (including `target_curve` and `warnings`).
+- In `web/modules/wasm_engine.js`:
+  - Import `decimateBands`, `calculateCurveDifference`, `calculatePeakCompositeGain` from `./biquad_math.js` (keeping existing imports).
+  - Add exported wrappers (NOTE: EVERY `mod.<name>` reference in `wasm_engine.js` MUST match an exact `#[wasm_bindgen]` export name in `lib.rs` for `test_wasm_engine_export_parity`!):
+    - `export function calculateExactPeakGainWasm(bands, fs = 48000)` -> calls `mod.calculate_exact_peak_gain(JSON.stringify(activeBands), fs)`, falls back to `calculatePeakCompositeGain(bands, 500, fs)`.
+    - `export function optimizeBandsLmWasm(bands, targetCount, fs = 48000)` -> calls `mod.optimize_bands_lm_json(JSON.stringify(bands), targetCount, fs)`, falls back to `{ bands: decimateBands(bands, targetCount), diff: calculateCurveDifference(decimateBands(bands, targetCount), 0, bands, 0, fs, 241) }`.
+    - `export function fitTargetCurveWasm(freqs, targetDb, targetBands = 5, options = null)` -> calls `mod.fit_target_curve_json(new Float64Array(freqs), new Float64Array(targetDb), targetBands, options ? JSON.stringify(options) : null)`. Throws if WASM unavailable.
+    - `export function parsePresetDetailedWasm(text)` -> calls `mod.parse_preset_detailed_json(text)`, returns parsed object or `null` if unavailable/error.
 
-### 2. `dac-peq-manager/web/modules/loudness_match.js`
-- `export function kWeightMagSq(hz, sampleRate = 48000)`:
-  - ITU-R BS.1770 K-weighting cascade of two analog-derived/bilinear biquads (Stage 1 pre-filter high-shelf +4 dB @ ~1681.97 Hz Q=0.707175; Stage 2 RLB high-pass @ ~38.135 Hz Q=0.500327).
-  - For `sampleRate === 48000` use standard BS.1770-4 coefficients:
-    - Stage 1: `b=[1.53512485958697, -2.69169618940638, 1.19839281085285]`, `a=[1, -1.69065929318241, 0.73248077421585]`
-    - Stage 2: `b=[1.0, -2.0, 1.0]`, `a=[1, -1.99004745483398, 0.99007225036621]`
-  - For arbitrary `sampleRate`, compute general BS.1770 bilinear coefficients (`f0=1681.974450955533, G=3.999843853973347, Q=0.7071752369554196` and `f0=38.13547087602444, Q=0.5003270373238773`).
-  - Evaluate `|H1(e^jw)|^2 * |H2(e^jw)|^2` (clamped `>= 0`, finite). At `1000 Hz`, normalize or verify `~1.0` (actually BS.1770 has `~0 dB` near `1 kHz`, `-3 dB` to `-8 dB` at `60-100 Hz`, and `+4 dB` at `4 kHz+`).
-- `export function computePassageSpectrum(leftSamples, rightSamples, sampleRate = 48000, fftSize = 4096)`:
-  - Import `FFT` from `./pink_wavetable.js`.
-  - Hann-windowed Welch periodogram with 50% overlap (`hop = fftSize / 2`). Handle buffers shorter than `fftSize` gracefully (zero-pad single frame). Handle mono (`!rightSamples`) by mirroring `leftSamples`.
-  - Weight each FFT bin `k = 0..fftSize/2` by `kWeightMagSq(k * binHz, sampleRate)` where `binHz = sampleRate / fftSize`.
-  - Return `{ leftPower: Float64Array, rightPower: Float64Array, reference: number, binHz: number }` where `reference = sum(leftPower[k] + rightPower[k])`.
-- `export function computeKWeightedTrimDb(spectrum, curveDbAtFreqFn)`:
-  - If `!spectrum || !(spectrum.reference > 0)` return `0.0`.
-  - Compute `equalized = sum_k (leftPower[k] + rightPower[k]) * Math.pow(10, curveDbAtFreqFn(k * binHz) / 10)`.
-  - If `!(equalized > 0) || !Number.isFinite(equalized)` return `0.0`.
-  - Return `Math.max(-12, Math.min(12, 10 * Math.log10(spectrum.reference / equalized)))`.
-- `export function computeAdaptiveAbTrim(spectrum, eqCurveFn, bypassCurveFn = () => 0, mode = "full")`:
-  - If `mode === "off"` or `!spectrum || !(spectrum.reference > 0)` return `{ eqTrimDb: 0, bypassTrimDb: 0 }`.
-  - Compute `eqTrim = computeKWeightedTrimDb(spectrum, eqCurveFn)` and `bpTrim = computeKWeightedTrimDb(spectrum, bypassCurveFn)`.
-  - Return `{ eqTrimDb: eqTrim, bypassTrimDb: bpTrim }`.
+### 2. `dac-peq-core/tests/test_fitter.rs`
+Keep existing 8 tests untouched. Append 3 tests:
+- `test_lm_optimizer_beats_heuristic_on_10_to_5_decimation`: 10-band realistic IEM preset -> `optimize_bands_lm(&bands, 5, 48000.0)` -> assert `out.len() == 5` and `diff.rms_db < 0.8`.
+- `test_bidirectional_boost_slope_guard_limits_narrow_dip_boost`: synthetic sharp `-12 dB` dip at 4 kHz (`0.1` oct width) vs broad `-6 dB` bass deficit (`20..120 Hz`); call `apply_bidirectional_boost_slope_limit(&freqs, &mut delta, 36.0)` -> assert narrow dip boost capped significantly below `12.0` (`< 7.0`) while `20 Hz` broad boost stays `>= 5.5`.
+- `test_fit_target_curve_graphiceq_direct`: 121-point curve (`20 * 2**(i/12)`) representing a smooth low-shelf + mid-cut + treble peak -> `fit_target_curve_with_options(&freqs, &db, 5, &FitOptions::default())` -> assert `preset.bands.len() == 5`, `preset.preamp <= 0.0`, `diff.rms_db < 1.2`.
 
-### 3. `dac-peq-manager/web/modules/live_ring_worklet.js`
-- `export function createStereoBuffer(sampleRate, maxSeconds = 12)`:
-  - `capacity = Math.max(1, Math.floor(sampleRate * maxSeconds))`.
-  - Returns `{ left: new Float32Array(capacity), right: new Float32Array(capacity), capacity, write: 0, filled: 0 }`.
-- `export class LiveRing`:
-  - `constructor(ring)` storing `this.ring = ring`.
-  - `append(ch0, ch1, offset = 0)`: appends stereo samples wrapping modulo `capacity`, updating `write` and `filled = Math.min(capacity, filled + count)`.
-  - `reset()`: zeroes `write = 0`, `filled = 0` (and clears buffers optional/clean).
-  - `take()`: returns chronological `{ sampleRate: undefined, length: filled, left: Float32Array(filled), right: Float32Array(filled) }` starting from oldest sample `(write - filled + capacity) % capacity`.
-- Guard `AudioWorkletProcessor` / `registerProcessor("openpeq-live-ring", LiveRingProcessor)` behind `if (typeof AudioWorkletProcessor !== "undefined" && typeof registerProcessor === "function")`.
-  - Inside `LiveRingProcessor`: keeps PCM strictly in RAM, skips leading silence (`abs <= 0.001`), handles `{ type: "record", value, reset }`, `{ type: "snapshot", id }`, and `{ type: "close" }`.
+### 3. `dac-peq-manager/web/modules/audio_audition.js`
+- Keep ALL existing exports & behaviors 100% compatible (`RAMP_TIME_CONSTANT`, `getWebAudioFilterType`, `createAudioAuditionController`, Double-EQ Guard, `startTone`, `stopTone`, `startNoise`, `stopNoise`, `startAxisPreview(freq, mode)` where `'bandpass'` STILL creates a `BiquadFilterNode` with `type = "bandpass"`!).
+- Import `{ createPinkBandWavetable, pinkKnee, pinkRate } from "./pink_wavetable.js"`, `{ computePassageSpectrum, computeKWeightedTrimDb } from "./loudness_match.js"`, and `{ computeCompositeCurve } from "./biquad_math.js"`.
+- Export `export function playbackStart(ctx, delay = 0.004)` -> `const sr = ctx.sampleRate || 48000; return (Math.round((ctx.currentTime || 0) * sr) + Math.ceil(delay * sr)) / sr;`.
+- Support `signal = "sine" | "pink13"` in `startTone(freq = 7000, signal = "sine")` and `startAxisPreview(freq, mode = "sine")`:
+  - Cache `createPinkBandWavetable()` buffer once per `AudioContext` sample rate.
+  - For `"pink13"`, loop the wavetable buffer with `source.playbackRate.setValueAtTime(pinkRate(f, ctx.sampleRate), now)` (and update via `setTargetAtTime` in `setToneFrequency` / `updateAxisPreview`).
+  - Route through `connectSourceThroughDspChain` (Double-EQ Guard preserved!).
+- Add Music Loop + Tab Capture + K-Weighted Loudness-Matched A/B + Blind Trial methods to controller:
+  - `loadAudioBuffer(audioBuffer, label = "Track")`: computes K-weighted spectrum from `getChannelData(0)` and optional channel 1 via `computePassageSpectrum`, stores strictly in RAM, returns `{ label, duration: audioBuffer.duration, hasSpectrum: true }`.
+  - `startMusicLoop()`: stops existing music source, creates looped `BufferSource` starting at `playbackStart(ctx)`. If `isDoubleEqGuarded()` is true, connects flat to `ctx.destination` (ZERO software biquads!). Otherwise routes through parallel `eqBranch` (live `buildFilterChain` + `eqTrimGain`) and `bypassBranch` (`bypassGain`) to `ctx.destination`, crossfading smoothly with `setTargetAtTime` according to active A/B mode and loudness match setting.
+  - `stopMusicLoop()`: fades & stops music source cleanly.
+  - `setAbMode(mode)` (`"eq" | "bypass"`): updates crossfade gains smoothly; returns `{ mode, trimDb }`.
+  - `setLoudnessMatchEnabled(enabled)`: enables/disables K-weighted trim on EQ branch and updates gain smoothly; returns `{ enabled, trimDb }`.
+  - `getLoudnessTrimDb()`: returns current computed K-weighted trim in dB (`0` if disabled/no spectrum).
+  - `startBlindTrial()`: randomizes `mapping = Math.random() < 0.5 ? { A: "eq", B: "bypass" } : { A: "bypass", B: "eq" }`, sets active choice `"A"`, returns `{ active: true, choice: "A" }`.
+  - `setBlindChoice(choice)` (`"A" | "B"`): switches playback to `mapping[choice]` without stopping loop.
+  - `revealBlindTrial()`: clears blind mode, returns `{ mapping, lastChoice }`.
+  - `startTabCapture()`: feature-detects `navigator?.mediaDevices?.getDisplayMedia`, requests `{ audio: true, video: true }`, stops video tracks immediately, loads `./modules/live_ring_worklet.js` via `ctx.audioWorklet.addModule`, connects `AudioWorkletNode(ctx, "openpeq-live-ring")`, sends `{ type: "record", value: true, reset: true }`, returns `{ active: true }`.
+  - `freezeTabLoop()`: sends `{ type: "snapshot", id }`, waits for snapshot message, builds `AudioBuffer` from returned stereo `Float32Array`s, calls `loadAudioBuffer(buf, "Tab Loop")`, stops capture tracks, starts `startMusicLoop()`.
+  - `stopTabCapture()`: sends `{ type: "close" }`, disconnects node, stops media tracks.
+  - Extend `getState()` with `toneSignal`, `isMusicActive`, `musicLabel`, `abMode`, `loudnessMatchEnabled`, `loudnessTrimDb`, `blindActive`, `blindChoice`, `isTabCapturing`.
+  - Update `updateFilters()` to also refresh the music EQ branch biquads and K-weighted trim gain when music is playing!
+  - **CRITICAL:** Never use `innerHTML`, `alert`, `confirm`, `prompt`, `localStorage`, or `indexedDB`.
 
-### 4. `dac-peq-manager/web/modules/autoeq_binary.js`
-- `export const AUTOEQ_BIN_BINS = 121;`
-- `export const AUTOEQ_BIN_FREQS = Float64Array.from({ length: AUTOEQ_BIN_BINS }, (_, i) => 20 * 2 ** (i / 12));`
-- `export function parseAutoEqBinaryCatalog(namesText, binaryBuffer)`:
-  - Split `namesText` on `/\r?\n/`, trim trailing empty lines (do NOT drop internal blank lines? Better: filter empty trailing lines via `.replace(/\r?\n$/, "").split(/\r?\n/)` when non-empty, `[]` when empty).
-  - Normalize `binaryBuffer` (accept `ArrayBuffer`, `Uint8Array`, `Int8Array`). Validate `byteLength === names.length * AUTOEQ_BIN_BINS`; if mismatch throw descriptive `Error`.
-  - Return `{ names, data: Int8Array, count: names.length }`.
-- `export function getCurveFromBinaryCatalog(catalog, index)`:
-  - Validate `index >= 0 && index < catalog.count` (throw `RangeError` otherwise).
-  - Extract `db = new Float64Array(AUTOEQ_BIN_BINS)` with `db[i] = catalog.data[index * AUTOEQ_BIN_BINS + i] / 10.0`.
-  - Return `{ freqs: AUTOEQ_BIN_FREQS, db }`.
-- `export function searchBinaryCatalog(catalog, query, maxResults = 24)`:
-  - Case-insensitive multi-word substring match against `catalog.names[i]`.
-  - Return array of up to `maxResults` objects: `{ name, source: "AutoEq Offline", binaryIndex: i, isBinaryCurve: true }`.
+### 4. `dac-peq-manager/web/modules/autoeq_client.js`
+- Keep `OFFLINE_AUTOEQ_FALLBACK`, `AUTOEQ_INDEX_URL`, `AUTOEQ_RAW_BASE`, `loadAutoEqDatabase`, `searchAutoEqEntries`, `parseAutoEqReadme`, `fetchAndParseAutoEqPreset` ALL exported and **keep `OFFLINE_AUTOEQ_FALLBACK` completely unchanged**.
+- Import `{ parseAutoEqBinaryCatalog, getCurveFromBinaryCatalog, searchBinaryCatalog } from "./autoeq_binary.js"`.
+- Add `export async function loadOfflineBinaryCatalog(baseUrl = "./data")`: fetches `${baseUrl}/autoeq.txt` and `${baseUrl}/autoeq.bin`, parses & caches via `parseAutoEqBinaryCatalog`, returns catalog or `null` on failure.
+- Update `loadAutoEqDatabase(onFallbackNotice = null)`: tries `loadOfflineBinaryCatalog()` first; if loaded, caches an entry array built from the binary catalog (`{ name, source: "AutoEq Offline", binaryIndex: i, isBinaryCurve: true }`) and returns it immediately (zero network calls to GitHub!). Falls back to existing GitHub Raw index fetch and `OFFLINE_AUTOEQ_FALLBACK` if unavailable.
+- Update `searchAutoEqEntries(entries, query, sourceFilter = "", maxResults = 24)`: works seamlessly for binary entries too (treat `sourceFilter` case-insensitively as before).
+- Update `fetchAndParseAutoEqPreset(entry)`: when `entry.isBinaryCurve === true` and binary catalog is loaded, extracts `{ freqs, db } = getCurveFromBinaryCatalog(binaryCatalog, entry.binaryIndex)` and returns `{ preamp: 0.0, bands: [], targetCurve: { freqs, db }, isOfflineBinary: true, isOfflineFallback: false }`.
 
-### 5. `dac-peq-manager/scripts/build_autoeq_bin.py`
-- Pure Python 3 stdlib only (`argparse`, `hashlib`, `math`, `pathlib`, `re`, `struct`, `sys`, `urllib.request`).
-- Constants:
-  - `AUTOEQ_REVISION = "7ae0f56d53074872b028649617a22bbb4232feb7"`
-  - `EXPECTED_ZIP_SHA256 = "96cc6df6cad65523c120cfd263f2c42a32eeb8a14a82dbfda25f23699c50c00b"`
-  - `BINS = 121`
-- Pure helper `pack_curves_to_binary(entries: list[tuple[str, list[tuple[float, float]]]]) -> tuple[str, bytes]`:
-  - Applies frequency-adaptive Gaussian smoothing (`20 * 2**(i/12)` Hz, `t = clamp(log2(f / 3500) / 1.5, 0, 1)`, `high = t*t*(3 - 2*t)`, `sigma = 0.045 + 0.175 * high`, `strength = 1.0 - 0.55 * high`), clamps smoothed gain to `[-12.0, 9.0]`, multiplies by `strength`, converts to signed `int8` tenths of a dB (`max(-128, min(127, round(10 * strength * clamp(gain, -12, 9))))`).
-  - Returns `(names_text, binary_bytes)` sorted by name with `names.encode` newline-delimited (no trailing blank mismatch!).
-- CLI `main()`:
-  - `--out-dir` (default `dac-peq-manager/web/data`).
-  - Fetches `results/hesuvi.zip`, `results/README.md`, `LICENSE` over **HTTPS** from `https://raw.githubusercontent.com/jaakkopasanen/AutoEq/{AUTOEQ_REVISION}/{path}`.
-  - Verifies `hashlib.sha256(zip_bytes).hexdigest() == EXPECTED_ZIP_SHA256`; aborts with non-zero exit if mismatch!
-  - Sequentially parses uncompressed local ZIP entries (`0x04034b50`), matches order with `results/README.md` (`^- \[(.+?)\]\(\./`, multiline), verifies `count == len(names)`, sorts by name, writes `autoeq.txt`, `autoeq.bin`, `autoeq-license.txt`.
+### 5. `dac-peq-manager/ATTRIBUTION.md` & `dac-peq-manager/tests/test_unveil_upgrades.py`
+- In `ATTRIBUTION.md`: add a concise section crediting [`EduardR02/unveil-eq`](https://github.com/EduardR02/unveil-eq) (MIT License) for warped-bilinear biquad math, branch-and-bound preamp, LM PEQ fitting, boost-slope guard, 1/3-oct pink wavetable, BS.1770 K-weighted loudness matching, rolling RAM `AudioWorklet` ring buffer, and compact binary AutoEq curve packing.
+- Create `dac-peq-manager/tests/test_unveil_upgrades.py` (skip Node tests if `node` missing) testing:
+  1. `pink_wavetable.js`: deterministic wavetable, peak `<= 1.0`, `FFT` roundtrip `< 1e-12`, `pinkKnee`/`pinkRate` clamping at 44.1 & 48 kHz.
+  2. `loudness_match.js`: `kWeightMagSq` at 44.1/48/96 kHz (`100 Hz < 1 kHz < 4 kHz`), `computePassageSpectrum` + `computeKWeightedTrimDb` recovers `-3.0 dB` for flat `+3.0 dB` boost, clamping to `[-12, 12]`.
+  3. `live_ring_worklet.js`: `LiveRing` wrap-around chronological snapshot & `reset()`.
+  4. `build_autoeq_bin.py` + `autoeq_binary.js`: roundtrip `pack_curves_to_binary` -> `parseAutoEqBinaryCatalog` -> `getCurveFromBinaryCatalog` + `searchBinaryCatalog` + length-mismatch `Error`.
+  5. `exporters.js`: `BW Oct 1.0` -> `Q ≈ 1.4142`, `# Unveil EQ - 48000 Hz` header + title after blank line, stereo `Channel: L/R` warning without duplicating R bands, `sin(w0) == 0` guard (never NaN).
+  6. `audio_audition.js`: `playbackStart` sample alignment, `'pink13'` wavetable tone/axis preview, `loadAudioBuffer` + `startMusicLoop` + K-weighted A/B + blind trial reveal + Double-EQ Guard bypassing biquads on music playback!
 
 ## Hard Rules
-- Read ONLY `CONTRACT.md` and your task file (these are brand-new files). Do NOT browse unrelated repo files.
+- Read ONLY `CONTRACT.md`, your task file, and your allowed files. Do NOT browse unrelated repo files.
+- Never weaken hardware safety guardrails or Double-EQ Guard.
 - Never use `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, `eval`, `alert`, `confirm`, or `prompt`.
-- Keep all code clean and strictly syntax-checked.
