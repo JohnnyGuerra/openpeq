@@ -2143,8 +2143,8 @@ function updateFitAccuracyBadge(diff) {
     return;
   }
   const rms = Number.isFinite(diff.rms_db) ? diff.rms_db : (Number.isFinite(diff.rms) ? diff.rms : 0);
-  const peak = Number.isFinite(diff.peak_db) ? diff.peak_db : (Number.isFinite(diff.peak_delta_db) ? diff.peak_delta_db : 0);
-  const peakFreq = Number.isFinite(diff.peak_freq_hz) ? diff.peak_freq_hz : (Number.isFinite(diff.freq) ? diff.freq : 0);
+  const peak = Number.isFinite(diff.max_diff_db) ? diff.max_diff_db : (Number.isFinite(diff.peak_db) ? diff.peak_db : 0);
+  const peakFreq = Number.isFinite(diff.max_diff_freq) ? diff.max_diff_freq : (Number.isFinite(diff.peak_freq_hz) ? diff.peak_freq_hz : 0);
   badge.textContent = `Fit RMS: ${rms.toFixed(2)} dB | Peak Δ: ±${Math.abs(peak).toFixed(2)} dB @ ${Math.round(peakFreq)} Hz`;
   badge.style.display = "inline-flex";
 }
@@ -2152,7 +2152,8 @@ function updateFitAccuracyBadge(diff) {
 function optimizeForHardware(bands, targetCount) {
   const res = optimizeBandsLmWasm(bands, targetCount, 48000);
   updateFitAccuracyBadge(res?.diff || null);
-  return sanitizeBandsForDevice(res.bands);
+  const chosen = Array.isArray(res?.bands) && res.bands.length > 0 ? res.bands : decimateBands(bands, targetCount);
+  return sanitizeBandsForDevice(chosen);
 }
 
 function updateTonePlayhead(freq = null) {
@@ -3112,6 +3113,7 @@ window.addEventListener("DOMContentLoaded", () => {
       const text = await file.text();
       let parsed = null;
       let isRawMeasurement = false;
+      let targetCurveFit = null;
 
       // 1. Try WASM detailed preset parser first (adds warnings + target_curve metadata)
       try {
@@ -3133,16 +3135,7 @@ window.addEventListener("DOMContentLoaded", () => {
                 const fullFit = fitTargetCurveWasm(freqs, dbs, 10, options);
                 const hwRes = activeHardwareBands === 10 ? fullFit : fitTargetCurveWasm(freqs, dbs, activeHardwareBands, options);
                 if (fullFit?.preset?.bands?.length) {
-                  referenceTargetCurve = {
-                    name: `${file.name.replace(/\.[^/.]+$/, "")} (10-Band Target Fit)`,
-                    bands: JSON.parse(JSON.stringify(fullFit.preset.bands)),
-                    preamp: fullFit.preset.preamp,
-                  };
-                  showTargetOverlay = true;
-                  currentPreset.bands = sanitizeBandsForDevice(hwRes?.preset?.bands?.length ? hwRes.preset.bands : fullFit.preset.bands);
-                  currentPreset.fullBands = JSON.parse(JSON.stringify(fullFit.preset.bands));
-                  currentPreset.preamp = Math.round((hwRes?.preset?.preamp ?? fullFit.preset.preamp) * 10) / 10;
-                  updateFitAccuracyBadge(hwRes?.diff || null);
+                  targetCurveFit = { fullFit, hwRes };
                 }
               }
             } catch (curveErr) {
@@ -3214,7 +3207,20 @@ window.addEventListener("DOMContentLoaded", () => {
           }
         }
       }
-      if (currentPreset.bands.length > activeHardwareBands) {
+      if (targetCurveFit) {
+        const { fullFit, hwRes } = targetCurveFit;
+        referenceTargetCurve = {
+          name: `${file.name.replace(/\.[^/.]+$/, "")} (10-Band Target Fit)`,
+          bands: JSON.parse(JSON.stringify(fullFit.preset.bands)),
+          preamp: fullFit.preset.preamp,
+        };
+        showTargetOverlay = true;
+        currentPreset.bands = sanitizeBandsForDevice(hwRes?.preset?.bands?.length ? hwRes.preset.bands : fullFit.preset.bands);
+        currentPreset.fullBands = JSON.parse(JSON.stringify(fullFit.preset.bands));
+        currentPreset.preamp = Math.round((hwRes?.preset?.preamp ?? fullFit.preset.preamp) * 10) / 10;
+        updateFitAccuracyBadge(hwRes?.diff || null);
+        showToast(`Imported target curve "${currentPreset.name}": LM-fitted into ${activeHardwareBands} hardware biquads.`);
+      } else if (currentPreset.bands.length > activeHardwareBands) {
         currentPreset.fullBands = [...currentPreset.bands];
         referenceTargetCurve = {
           name: `${currentPreset.name} (${currentPreset.bands.length}-Band Target)`,

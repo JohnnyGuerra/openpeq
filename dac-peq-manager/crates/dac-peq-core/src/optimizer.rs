@@ -251,13 +251,10 @@ pub fn decimate_bands(
         });
     }
 
+    // Keep `decimate_bands` strictly deterministic & parity-locked with Python/JS.
+    // Call `optimize_bands_lm` for joint Levenberg-Marquardt compression.
     if refit_gains {
         result = refit_decimated_gains(&working_bands, &result, fs);
-        let (lm_bands, lm_diff) = optimize_bands_lm_internal(&working_bands, target_count, fs);
-        let heuristic_diff = calculate_curve_difference(&working_bands, 0.0, &result, 0.0, fs, 241);
-        if !lm_bands.is_empty() && lm_diff.rms_db < heuristic_diff.rms_db {
-            return lm_bands;
-        }
     }
 
     result.sort_by(|a, b| {
