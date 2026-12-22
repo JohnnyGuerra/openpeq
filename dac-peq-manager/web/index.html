@@ -15,8 +15,8 @@
   </script>
   <meta name="description" content="Open-source WebHID flasher for KTMicro KT02H20 / WalkPlay USB DACs (Kiwi Ears Allegro Mini, BASN BmasterX 6) and Host DSP generator for JCALLY JM6 Pro (Conexant CX31993).">
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2300d2ff' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2 10v3'/%3E%3Cpath d='M6 6v11'/%3E%3Cpath d='M10 3v18'/%3E%3Cpath d='M14 8v7'/%3E%3Cpath d='M18 5v13'/%3E%3Cpath d='M22 10v3'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="styles.css?v=15">
-  <script type="module" src="app.js?v=20261211_01"></script>
+  <link rel="stylesheet" href="styles.css?v=16">
+  <script type="module" src="app.js?v=20261221_01"></script>
 </head>
 <body>
   <div class="container">
@@ -329,12 +329,23 @@
             </div>
             <div style="display: flex; align-items: center; gap: 0.3rem; font-size: 0.74rem; background: var(--bg-card); padding: 0.15rem 0.45rem; border-radius: 4px; border: 1px solid var(--border-color);">
               <label for="selAxisPreviewMode" style="color: var(--text-muted);">Axis Scrub:</label>
+             <div style="display: flex; align-items: center; gap: 0.3rem; font-size: 0.74rem; background: var(--bg-card); padding: 0.15rem 0.45rem; border-radius: 4px; border: 1px solid var(--border-color);">
+              <label for="selSweepSignal" style="color: var(--text-muted);">Signal:</label>
+              <select id="selSweepSignal" aria-label="Sweep Signal Type" style="width: auto; max-width: 100%; padding: 0.1rem 0.25rem; font-size: 0.74rem; background: transparent; border: none; color: var(--text-primary);">
+                <option value="sine">Pure Sine</option>
+                <option value="pink13" selected>1/3-Oct Pink Noise</option>
+              </select>
+            </div>
+            <div style="display: flex; align-items: center; gap: 0.3rem; font-size: 0.74rem; background: var(--bg-card); padding: 0.15rem 0.45rem; border-radius: 4px; border: 1px solid var(--border-color);">
+              <label for="selAxisPreviewMode" style="color: var(--text-muted);">Axis Scrub:</label>
               <select id="selAxisPreviewMode" aria-label="X-Axis Frequency Preview Mode" style="width: auto; max-width: 100%; padding: 0.1rem 0.25rem; font-size: 0.74rem; background: transparent; border: none; color: var(--text-primary);" title="Drag along the bottom frequency axis to audition that frequency">
-                <option value="sine" selected>Sine Tone</option>
+                <option value="sine">Pure Sine</option>
+                <option value="pink13">1/3-Oct Pink Wavetable</option>
                 <option value="bandpass">Bandpass Noise</option>
               </select>
             </div>
             <div class="tone-transport-group">
+              <button type="button" id="btnMarkEarPeak" class="quick-tag" title="Mark piercing ear-canal peak during sweep and insert/snap a -2.5 dB Q=4.0 notch cut (Shortcut: Space while sweeping)">Mark Peak (Space)</button>
               <button id="btnTonePlay" class="quick-tag tone-transport-btn" title="Play steady sine tone at the selected slider frequency">▶ Sine Tone</button>
               <button id="btnToneSweep" class="quick-tag tone-transport-btn" title="Run continuous logarithmic sine sweep across the chosen mode range">🔄 Run Sweep</button>
               <button id="btnPinkNoise" class="quick-tag tone-transport-btn" title="Audition full-spectrum pink noise through the active PEQ filter chain">📻 Pink Noise</button>
@@ -357,6 +368,32 @@
       </div>
 
       <!-- Collapsible Output-Impedance Interaction Preview (Simulation Only) -->
+      <details id="musicAuditionPanel" class="music-audition-panel">
+        <summary class="collapsible-summary">
+          <span>🎵 Music Audition &amp; Loudness-Matched A/B</span>
+          <span class="summary-hint">Audition your EQ against local tracks or tab audio</span>
+          <span id="lblMusicStatus" class="sim-swing-badge" aria-live="polite">No track loaded</span>
+        </summary>
+        <div class="music-audition-controls">
+          <button type="button" id="btnLoadMusicFile" class="quick-tag">Load Audio File</button>
+          <input type="file" id="fileInputMusic" accept="audio/*" aria-label="Load local audio file for EQ auditioning" class="visually-hidden">
+          <button type="button" id="btnCaptureTab" class="quick-tag">Capture Tab Audio</button>
+          <button type="button" id="btnFreezeTabLoop" class="quick-tag" disabled>Freeze Loop</button>
+          <button type="button" id="btnMusicPlay" class="quick-tag tone-transport-btn" disabled>Play Loop</button>
+          <div role="group" aria-label="A/B Comparison Controls" class="music-ab-group">
+            <button type="button" id="btnAbEq" class="quick-tag active" aria-pressed="true" disabled>EQ Active</button>
+            <button type="button" id="btnAbBypass" class="quick-tag" aria-pressed="false" disabled>Bypass (Stock)</button>
+            <button type="button" id="btnBlindTest" class="quick-tag" disabled>Blind A/B</button>
+            <button type="button" id="btnBlindReveal" class="quick-tag" style="display: none;">Reveal</button>
+          </div>
+          <label class="checkbox-label" for="chkLoudnessMatch">
+            <input type="checkbox" id="chkLoudnessMatch" checked>
+            <span>K-Weighted Loudness Match</span>
+          </label>
+          <span id="lblLoudnessTrim" style="font-family: var(--font-mono); font-size: 0.72rem; color: var(--accent-cyan);">Trim: 0.0 dB</span>
+        </div>
+      </details>
+
       <details id="impedanceSimPanel" class="impedance-sim-panel">
         <summary class="collapsible-summary">
           <span>⚡ Output-Impedance Interaction Preview</span>
@@ -626,6 +663,7 @@
           <summary class="collapsible-summary">
             <span>🎯 AutoEq Fitter Guardrails</span>
             <span class="summary-hint">Controls raw CSV/TXT measurement fitting &amp; re-fits live when adjusted</span>
+            <span id="lblFitAccuracy" class="sim-swing-badge" aria-live="polite" style="display: none;"></span>
           </summary>
           <div class="guardrails-grid">
             <div class="guardrail-box">
@@ -782,8 +820,9 @@
         Protocol reverse-engineering credited to
         <a href="https://github.com/gxcreator/ktmicro-tools" target="_blank" rel="noopener">gxcreator/ktmicro-tools</a>,
         <a href="https://github.com/jeromeof/devicePEQ" target="_blank" rel="noopener">jeromeof/devicePEQ</a>,
-        <a href="https://github.com/Ircama/ja11-config" target="_blank" rel="noopener">Ircama/ja11-config</a>, and
-        <a href="https://github.com/MiyukiVigil/Hub_Moon" target="_blank" rel="noopener">MiyukiVigil/Hub_Moon</a>.
+        <a href="https://github.com/Ircama/ja11-config" target="_blank" rel="noopener">Ircama/ja11-config</a>,
+        <a href="https://github.com/MiyukiVigil/Hub_Moon" target="_blank" rel="noopener">MiyukiVigil/Hub_Moon</a>, and
+        <a href="https://github.com/EduardR02/unveil-eq" target="_blank" rel="noopener">EduardR02/unveil-eq</a>.
         EQ filter math grounded in Robert Bristow-Johnson's Audio EQ Cookbook. Measurements powered by
         <a href="https://github.com/jaakkopasanen/AutoEq" target="_blank" rel="noopener">jaakkopasanen/AutoEq</a> &amp;
         <a href="https://squig.link" target="_blank" rel="noopener">Squiglink</a>.
