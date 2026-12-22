@@ -3,7 +3,13 @@
  * Integrates compiled Rust core (crates/dac-peq-wasm) into the browser Web Flasher.
  */
 
-import { computeCompositeCurve, generateLogFrequencies } from "./biquad_math.js";
+import {
+  computeCompositeCurve,
+  generateLogFrequencies,
+  decimateBands,
+  calculateCurveDifference,
+  calculatePeakCompositeGain,
+} from "./biquad_math.js";
 import { loadTable } from "./safety_guard.js";
 import { formatPipeWireConf, formatEqualizerApo, formatEqualizer314 } from "./exporters.js";
 
@@ -22,7 +28,7 @@ export async function initWasmEngine() {
     wasmReady = true;
     // Rust cannot read a file in the browser, so hand it the same table the JS guard uses.
     wasmImport.set_device_table(JSON.stringify(await loadTable("dacs.json")));
-    const version = typeof wasmImport.wasm_version === "function" ? wasmImport.wasm_version() : "0.3.3";
+    const version = typeof wasmImport.wasm_version === "function" ? wasmImport.wasm_version() : "0.4.0";
     console.log(`%c[WASM Engine] Rust Core v${version} active`, "color: #10b981; font-weight: bold;");
     return true;
   } catch (err) {
@@ -202,4 +208,81 @@ export function generateEqualizer314ConfigWasm(preset) {
   }
   const bands = Array.isArray(preset) ? preset : (preset?.bands || []);
   return formatEqualizer314(preset || {}, bands);
+}
+
+function normalizeBands(bands) {
+  return (bands || []).map((b) => ({
+    freq: Number(b.freq ?? b.f ?? 1000),
+    gain: Number(b.gain ?? b.g ?? 0),
+    q: Number(b.q ?? 1.0),
+    type: String(b.type || "PK").toUpperCase(),
+    enabled: b.enabled !== false,
+  })).filter((b) => b.enabled);
+}
+
+// Exact peak composite gain computed in Rust (falls back to dense JS sampling).
+export function calculateExactPeakGainWasm(bands, fs = 48000) {
+  const activeBands = normalizeBands(bands);
+  const mod = getWasmEngine();
+  if (mod && typeof mod.calculate_exact_peak_gain === "function") {
+    try {
+      return mod.calculate_exact_peak_gain(JSON.stringify(activeBands), fs);
+    } catch (err) {
+      console.warn("[WASM Engine] calculate_exact_peak_gain error, falling back:", err);
+    }
+  }
+  return calculatePeakCompositeGain(activeBands, 500, fs);
+}
+
+// LM-optimized band reduction via Rust core (falls back to heuristic decimation).
+export function optimizeBandsLmWasm(bands, targetCount, fs = 48000) {
+  const mod = getWasmEngine();
+  if (mod && typeof mod.optimize_bands_lm_json === "function") {
+    try {
+      return JSON.parse(mod.optimize_bands_lm_json(JSON.stringify(bands), targetCount, fs));
+    } catch (err) {
+      console.warn("[WASM Engine] optimize_bands_lm_json error, falling back:", err);
+    }
+  }
+  const reduced = decimateBands(bands, targetCount, true, fs);
+  return {
+    bands: reduced,
+    diff: calculateCurveDifference(reduced, 0, bands, 0, fs, 241),
+  };
+}
+
+// Direct LM fitting of an arbitrary target curve (GraphicEQ / AutoEq bin / APO) in Rust.
+export function fitTargetCurveWasm(freqs, targetDb, targetBands = 5, options = null) {
+  const mod = getWasmEngine();
+  if (mod && typeof mod.fit_target_curve_json === "function") {
+    try {
+      const optionsJson = options ? JSON.stringify(options) : null;
+      const jsonStr = mod.fit_target_curve_json(
+        new Float64Array(freqs),
+        new Float64Array(targetDb),
+        targetBands,
+        optionsJson
+      );
+      return JSON.parse(jsonStr);
+    } catch (err) {
+      console.warn("[WASM Engine] fit_target_curve_json error:", err);
+      throw err;
+    }
+  }
+  throw new Error("WASM Engine not ready or fit_target_curve_json unsupported.");
+}
+
+// Detailed preset parsing including target_curve and warnings (falls back to null).
+export function parsePresetDetailedWasm(text) {
+  const mod = getWasmEngine();
+  if (mod && typeof mod.parse_preset_detailed_json === "function") {
+    try {
+      const jsonStr = mod.parse_preset_detailed_json(text);
+      return JSON.parse(jsonStr);
+    } catch (err) {
+      console.warn("[WASM Engine] parse_preset_detailed_json error:", err);
+      return null;
+    }
+  }
+  return null;
 }

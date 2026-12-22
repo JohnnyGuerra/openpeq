@@ -3,15 +3,16 @@ use wasm_bindgen::prelude::*;
 
 use dac_peq_core::models::{BiquadBand, FilterType, PeqPreset};
 use dac_peq_core::{
-    calculate_curve_difference, calculate_rbj_biquad, compute_composite_response,
-    decimate_bands, encode_factory_reset, encode_nvram_commit, encode_preset_payload,
-    format_equalizer_apo, format_pipewire_filter_chain, format_wavelet_graphiceq,
-    generate_log_frequencies, is_conexant_cx31993, DEFAULT_CX31993_SINK,
+    calculate_curve_difference, calculate_exact_peak_composite_gain, calculate_rbj_biquad,
+    compute_composite_response, decimate_bands, encode_factory_reset, encode_nvram_commit,
+    encode_preset_payload, format_equalizer_apo, format_pipewire_filter_chain,
+    format_wavelet_graphiceq, generate_log_frequencies, is_conexant_cx31993,
+    optimize_bands_lm, DEFAULT_CX31993_SINK,
 };
 
 #[wasm_bindgen]
 pub fn wasm_version() -> String {
-    "0.3.3".to_string()
+    "0.4.0".to_string()
 }
 
 #[wasm_bindgen]
@@ -327,6 +328,68 @@ pub fn fit_measurement_with_options_json(
     ).map_err(|e| JsValue::from_str(&e.to_string()))?;
 
     serde_json::to_string(&preset)
+        .map_err(|e| JsValue::from_str(&format!("Serialization error: {e}")))
+}
+
+#[wasm_bindgen]
+pub fn calculate_exact_peak_gain(
+    bands_json: &str,
+    fs: f64,
+) -> std::result::Result<f64, JsValue> {
+    let bands: Vec<BiquadBand> = serde_json::from_str(bands_json)
+        .map_err(|e| JsValue::from_str(&format!("Invalid bands JSON: {e}")))?;
+    Ok(calculate_exact_peak_composite_gain(&bands, fs))
+}
+
+#[wasm_bindgen]
+pub fn optimize_bands_lm_json(
+    bands_json: &str,
+    target_count: usize,
+    fs: Option<f64>,
+) -> std::result::Result<String, JsValue> {
+    let bands: Vec<BiquadBand> = serde_json::from_str(bands_json)
+        .map_err(|e| JsValue::from_str(&format!("Invalid bands JSON: {e}")))?;
+    let (optimized, diff) = optimize_bands_lm(&bands, target_count, fs.unwrap_or(48000.0));
+    serde_json::to_string(&serde_json::json!({
+        "bands": optimized,
+        "diff": diff,
+    }))
+    .map_err(|e| JsValue::from_str(&format!("Serialization error: {e}")))
+}
+
+#[wasm_bindgen]
+pub fn fit_target_curve_json(
+    freqs: &[f64],
+    target_db: &[f64],
+    target_bands: usize,
+    options_json: Option<String>,
+) -> std::result::Result<String, JsValue> {
+    let options: dac_peq_core::fitter::FitOptions = match options_json {
+        Some(ref raw) if !raw.trim().is_empty() => serde_json::from_str(raw)
+            .map_err(|e| JsValue::from_str(&format!("Invalid FitOptions JSON: {e}")))?,
+        _ => dac_peq_core::fitter::FitOptions::default(),
+    };
+
+    let (preset, diff) = dac_peq_core::fitter::fit_target_curve_with_options(
+        freqs,
+        target_db,
+        target_bands,
+        &options,
+    )
+    .map_err(|e| JsValue::from_str(&e.to_string()))?;
+
+    serde_json::to_string(&serde_json::json!({
+        "preset": preset,
+        "diff": diff,
+    }))
+    .map_err(|e| JsValue::from_str(&format!("Serialization error: {e}")))
+}
+
+#[wasm_bindgen]
+pub fn parse_preset_detailed_json(input_text: &str) -> std::result::Result<String, JsValue> {
+    let parsed = dac_peq_core::parser::parse_preset_permissive(input_text)
+        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+    serde_json::to_string(&parsed)
         .map_err(|e| JsValue::from_str(&format!("Serialization error: {e}")))
 }
 
