@@ -3,6 +3,7 @@
 export const memory: WebAssembly.Memory;
 export const calculate_biquad: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
 export const calculate_curve_difference_json: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
+export const calculate_exact_peak_gain: (a: number, b: number, c: number) => [number, number, number];
 export const calculate_peak_gain: (a: number, b: number, c: number) => [number, number, number];
 export const calculate_recommended_preamp: (a: number, b: number, c: number, d: number) => [number, number, number];
 export const check_is_conexant_cx31993: (a: number, b: number, c: number, d: number) => number;
@@ -21,9 +22,12 @@ export const export_pipewire_conf: (a: number, b: number, c: number, d: number) 
 export const export_wavelet_txt: (a: number, b: number) => [number, number, number, number];
 export const fit_measurement_to_target_json: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
 export const fit_measurement_with_options_json: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
+export const fit_target_curve_json: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
 export const generate_apo_config: (a: number, b: number) => [number, number, number, number];
 export const generate_pipewire_config: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+export const optimize_bands_lm_json: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
 export const parse_any_preset_to_json: (a: number, b: number) => [number, number, number, number];
+export const parse_preset_detailed_json: (a: number, b: number) => [number, number, number, number];
 export const set_device_table: (a: number, b: number) => [number, number, number, number];
 export const wasm_version: () => [number, number];
 export const __wbindgen_externrefs: WebAssembly.Table;

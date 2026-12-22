@@ -54,6 +54,21 @@ export function calculate_curve_difference_json(bands_a_json, preamp_a, bands_b_
  * @param {number} fs
  * @returns {number}
  */
+export function calculate_exact_peak_gain(bands_json, fs) {
+    const ptr0 = passStringToWasm0(bands_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.calculate_exact_peak_gain(ptr0, len0, fs);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0];
+}
+
+/**
+ * @param {string} bands_json
+ * @param {number} fs
+ * @returns {number}
+ */
 export function calculate_peak_gain(bands_json, fs) {
     const ptr0 = passStringToWasm0(bands_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
     const len0 = WASM_VECTOR_LEN;
@@ -422,6 +437,38 @@ export function fit_measurement_with_options_json(measurement_text, target_name,
 }
 
 /**
+ * @param {Float64Array} freqs
+ * @param {Float64Array} target_db
+ * @param {number} target_bands
+ * @param {string | null} [options_json]
+ * @returns {string}
+ */
+export function fit_target_curve_json(freqs, target_db, target_bands, options_json) {
+    let deferred5_0;
+    let deferred5_1;
+    try {
+        const ptr0 = passArrayF64ToWasm0(freqs, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passArrayF64ToWasm0(target_db, wasm.__wbindgen_malloc);
+        const len1 = WASM_VECTOR_LEN;
+        var ptr2 = isLikeNone(options_json) ? 0 : passStringToWasm0(options_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        var len2 = WASM_VECTOR_LEN;
+        const ret = wasm.fit_target_curve_json(ptr0, len0, ptr1, len1, target_bands, ptr2, len2);
+        var ptr4 = ret[0];
+        var len4 = ret[1];
+        if (ret[3]) {
+            ptr4 = 0; len4 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred5_0 = ptr4;
+        deferred5_1 = len4;
+        return getStringFromWasm0(ptr4, len4);
+    } finally {
+        wasm.__wbindgen_free(deferred5_0, deferred5_1, 1);
+    }
+}
+
+/**
  * @param {string} preset_json
  * @returns {string}
  */
@@ -475,6 +522,33 @@ export function generate_pipewire_config(preset_json, sink_target) {
 }
 
 /**
+ * @param {string} bands_json
+ * @param {number} target_count
+ * @param {number | null} [fs]
+ * @returns {string}
+ */
+export function optimize_bands_lm_json(bands_json, target_count, fs) {
+    let deferred3_0;
+    let deferred3_1;
+    try {
+        const ptr0 = passStringToWasm0(bands_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.optimize_bands_lm_json(ptr0, len0, target_count, !isLikeNone(fs), isLikeNone(fs) ? 0 : fs);
+        var ptr2 = ret[0];
+        var len2 = ret[1];
+        if (ret[3]) {
+            ptr2 = 0; len2 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred3_0 = ptr2;
+        deferred3_1 = len2;
+        return getStringFromWasm0(ptr2, len2);
+    } finally {
+        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+    }
+}
+
+/**
  * @param {string} input_text
  * @returns {string}
  */
@@ -485,6 +559,31 @@ export function parse_any_preset_to_json(input_text) {
         const ptr0 = passStringToWasm0(input_text, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len0 = WASM_VECTOR_LEN;
         const ret = wasm.parse_any_preset_to_json(ptr0, len0);
+        var ptr2 = ret[0];
+        var len2 = ret[1];
+        if (ret[3]) {
+            ptr2 = 0; len2 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred3_0 = ptr2;
+        deferred3_1 = len2;
+        return getStringFromWasm0(ptr2, len2);
+    } finally {
+        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+    }
+}
+
+/**
+ * @param {string} input_text
+ * @returns {string}
+ */
+export function parse_preset_detailed_json(input_text) {
+    let deferred3_0;
+    let deferred3_1;
+    try {
+        const ptr0 = passStringToWasm0(input_text, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.parse_preset_detailed_json(ptr0, len0);
         var ptr2 = ret[0];
         var len2 = ret[1];
         if (ret[3]) {
