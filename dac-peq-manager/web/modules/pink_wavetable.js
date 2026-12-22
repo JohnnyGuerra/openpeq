@@ -79,16 +79,17 @@ export class FFT {
     }
 
     // Radix-2 butterflies.
-    const half = size / 2;
     for (let len = 2; len <= size; len <<= 1) {
+      const halfLen = len >> 1;
       const step = size / len;
+      const sign = inverse ? -1 : 1;
       for (let i = 0; i < size; i += len) {
-        for (let j = 0; j < half; j += step) {
-          const m = (j * (size / len)) / 2;
+        for (let j = 0; j < halfLen; j++) {
+          const m = j * step;
           const wRe = this.twRe[m];
-          const wIm = this.twIm[m] * (inverse ? -1 : 1);
+          const wIm = this.twIm[m] * sign;
           const a = i + j;
-          const b = a + half;
+          const b = a + halfLen;
           const br = re[b];
           const bi = im[b];
           const tr = wRe * br - wIm * bi;
@@ -151,40 +152,39 @@ export function createPinkBandWavetable() {
   }
   fft.transform(true);
 
-  // Interpolate the complex envelope with cubic Catmull-Rom onto the table.
+  // Interpolate the complex envelope with cubic Catmull-Rom onto the table,
+  // then modulate it onto the carrier (32 samples/cycle).
+  const mask = size - 1;
   const half = stride / 2; // 16 samples per envelope point
   const out = new Float32Array(stride * cycles);
   const re = fft.real;
   const im = fft.imag;
+  const cos = new Float64Array(stride);
+  const sin = new Float64Array(stride);
+  for (let i = 0; i < stride; i++) {
+    const angle = (2 * Math.PI * i) / stride;
+    cos[i] = Math.cos(angle);
+    sin[i] = Math.sin(angle);
+  }
 
-  for (let p = 0; p < stride * cycles; p++) {
-    const env = (p / stride) % cycles; // fractional envelope position in [0, cycles)
-    const k0 = Math.floor(env);
-    const t = env - k0;
-    const u = 1 - t;
-    const s = t * u * 0.5;
-    const wa = -u * s;
-    const wb = u + (2 - 3 * t) * s;
-    const wc = t + (3 * t - 1) * s;
-    const wd = -t * s;
-
-    const i0 = ((k0 - 1 + cycles) % cycles);
-    const i1 = k0 % cycles;
-    const i2 = (k0 + 1) % cycles;
-    const i3 = (k0 + 2) % cycles;
-
-    let reSum = 0;
-    let imSum = 0;
-    // Envelope bins live in real/imag pairs at index bin (0..cycles-1) mapped
-    // to both +freq and mirrored -freq storage: bin b -> index b and size - b.
-    const readRe = (b) => re[b] + re[(size - b) & (size - 1)];
-    const readIm = (b) => im[b] - im[(size - b) & (size - 1)];
-
-    reSum = wa * readRe(i0) + wb * readRe(i1) + wc * readRe(i2) + wd * readRe(i3);
-    imSum = wa * readIm(i0) + wb * readIm(i1) + wc * readIm(i2) + wd * readIm(i3);
-
-    const angle = (2 * Math.PI * p) / stride;
-    out[p] = reSum * Math.cos(angle) - imSum * Math.sin(angle);
+  for (let i = 0; i < size; i++) {
+    const a = (i - 1) & mask;
+    const b = (i + 1) & mask;
+    const c = (i + 2) & mask;
+    for (let j = 0; j < half; j++) {
+      const t = j / half;
+      const u = 1 - t;
+      const s = t * u * 0.5;
+      const wa = -u * s;
+      const wb = u + (2 - 3 * t) * s;
+      const wc = t + (3 * t - 1) * s;
+      const wd = -t * s;
+      const x = wa * re[a] + wb * re[i] + wc * re[b] + wd * re[c];
+      const y = wa * im[a] + wb * im[i] + wc * im[b] + wd * im[c];
+      const n = i * half + j;
+      const p = n % stride;
+      out[n] = x * cos[p] - y * sin[p];
+    }
   }
 
   // Peak-normalize so max |sample| === 1.0.

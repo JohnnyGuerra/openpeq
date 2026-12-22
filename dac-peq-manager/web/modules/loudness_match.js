@@ -59,24 +59,22 @@ export function kWeightMagSq(hz, sampleRate = 48000) {
     s2 = { b: [1.0, -2.0, 1.0], a: [1, -1.99004745483398, 0.99007225036621] };
   } else {
     const fs = sampleRate;
-    // Stage 1: high shelf, G = 3.999843853973347 dB, f0 = 1681.974450955533 Hz,
-    // Q = 0.7071752369554196 (BS.1770 general bilinear form).
+    // Stage 1: ITU-R BS.1770-4 pre-filter high shelf (exact arbitrary sample-rate bilinear form).
     const G = 3.999843853973347;
     const f0 = 1681.974450955533;
     const Q = 0.7071752369554196;
-    const A = 10 ** (G / 40);
     const Ks = Math.tan((Math.PI * f0) / fs);
     const Ks2 = Ks * Ks;
-    const sqrtA = Math.sqrt(A);
-    const alphaS = (sqrtA * Ks) / Q;
-    const normS = 1 + alphaS / A + Ks2;
+    const Vh = Math.pow(10.0, G / 20.0);
+    const Vb = Math.pow(Vh, 0.4996667741545416);
+    const normS = 1.0 + Ks / Q + Ks2;
     const shelf = {
       b: [
-        (A + 1 + (A - 1) * Ks2 + 2 * sqrtA * alphaS) / normS,
-        (-2 * (A - 1 + (A - 1) * Ks2)) / normS,
-        (A + 1 + (A - 1) * Ks2 - 2 * sqrtA * alphaS) / normS,
+        (Vh + (Vb * Ks) / Q + Ks2) / normS,
+        (2.0 * (Ks2 - Vh)) / normS,
+        (Vh - (Vb * Ks) / Q + Ks2) / normS,
       ],
-      a: [1, (2 * (Ks2 - 1)) / normS, (A + 1 - (A - 1) * Ks2 + 2 * sqrtA * alphaS) / normS],
+      a: [1.0, (2.0 * (Ks2 - 1.0)) / normS, (1.0 - Ks / Q + Ks2) / normS],
     };
 
     // Stage 2: RLB high-pass, f0 = 38.13547087602444 Hz, Q = 0.5003270373238773.
