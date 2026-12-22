@@ -78,6 +78,10 @@ import {
   fitMeasurementToTargetWasm,
   fitMeasurementWithOptionsWasm,
   generateEqualizer314ConfigWasm,
+  optimizeBandsLmWasm,
+  fitTargetCurveWasm,
+  parsePresetDetailedWasm,
+  calculateExactPeakGainWasm,
   wasm,
 } from "./modules/wasm_engine.js";
 
@@ -982,7 +986,12 @@ function setHardwareBandArchitecture(bandCount) {
     currentPreset.fullBands = currentPreset.bands.map((b) => ({ ...b }));
   }
 
-  currentPreset.bands = sanitizeBandsForDevice(decimateBands(currentPreset.fullBands, activeHardwareBands));
+  if (currentPreset.fullBands.length > activeHardwareBands) {
+    // Wave 4: Levenberg–Marquardt band-budget optimizer with fit-accuracy badge
+    currentPreset.bands = optimizeForHardware(currentPreset.fullBands, activeHardwareBands);
+  } else {
+    currentPreset.bands = sanitizeBandsForDevice(decimateBands(currentPreset.fullBands, activeHardwareBands));
+  }
   resetMacroControls(currentPreset.bands);
   updateEqCapsBadge();
   buildControlsUI();
@@ -2110,6 +2119,40 @@ function initSharedAudioContext() {
 
 function updateWebAudioFilters() {
   audioAudition.updateFilters();
+  const lblTrim = document.getElementById("lblLoudnessTrim");
+  if (lblTrim) {
+    const st = typeof audioAudition.getState === "function" ? audioAudition.getState() : {};
+    if (st.isMusicActive) {
+      let trimDb = 0;
+      if (typeof audioAudition.getLoudnessTrimDb === "function") {
+        const raw = audioAudition.getLoudnessTrimDb();
+        trimDb = Number.isFinite(raw) ? raw : 0;
+      }
+      lblTrim.textContent = `Trim: ${trimDb.toFixed(1)} dB`;
+    }
+  }
+}
+
+// ── Wave 4: Fit-accuracy badge & Levenberg–Marquardt hardware optimizer helpers ──
+function updateFitAccuracyBadge(diff) {
+  const badge = document.getElementById("lblFitAccuracy");
+  if (!badge) return;
+  if (!diff) {
+    badge.style.display = "none";
+    badge.textContent = "";
+    return;
+  }
+  const rms = Number.isFinite(diff.rms_db) ? diff.rms_db : (Number.isFinite(diff.rms) ? diff.rms : 0);
+  const peak = Number.isFinite(diff.peak_db) ? diff.peak_db : (Number.isFinite(diff.peak_delta_db) ? diff.peak_delta_db : 0);
+  const peakFreq = Number.isFinite(diff.peak_freq_hz) ? diff.peak_freq_hz : (Number.isFinite(diff.freq) ? diff.freq : 0);
+  badge.textContent = `Fit RMS: ${rms.toFixed(2)} dB | Peak Δ: ±${Math.abs(peak).toFixed(2)} dB @ ${Math.round(peakFreq)} Hz`;
+  badge.style.display = "inline-flex";
+}
+
+function optimizeForHardware(bands, targetCount) {
+  const res = optimizeBandsLmWasm(bands, targetCount, 48000);
+  updateFitAccuracyBadge(res?.diff || null);
+  return sanitizeBandsForDevice(res.bands);
 }
 
 function updateTonePlayhead(freq = null) {
@@ -2165,7 +2208,8 @@ function stopAudioGenerators() {
 
 function startTone(freq = 7000, isSweep = false) {
   stopAudioGenerators();
-  audioAudition.startTone(freq);
+  const signalType = document.getElementById("selSweepSignal")?.value || "sine";
+  audioAudition.startTone(freq, signalType);
   updateTonePlayhead(freq);
 
   if (!isSweep) {
@@ -2265,22 +2309,49 @@ export async function performDatabaseSearch() {
 async function pullCommunityPreset(entry) {
   showToast(`Fetching ${activeHardwareBands}-band PEQ profile for ${entry.name}...`);
   try {
-    const { preamp, bands, isOfflineFallback } = await fetchAndParseAutoEqPreset(entry);
-    const optimizedBands = sanitizeBandsForDevice(decimateBands(bands, activeHardwareBands));
+    const { preamp, bands, isOfflineFallback, targetCurve } = await fetchAndParseAutoEqPreset(entry);
+
+    let finalBands;
+    let finalPreamp;
+    let referenceBands = JSON.parse(JSON.stringify(bands));
+    let referencePreamp = preamp;
+
+    if (targetCurve && Array.isArray(targetCurve.freqs) && Array.isArray(targetCurve.db)) {
+      // Wave 4: fit the offline 6,033-profile AutoEq target curve via WASM
+      const { options } = getFitGuardrailOptions();
+      const fullRes = fitTargetCurveWasm(targetCurve.freqs, targetCurve.db, 10, options);
+      const hwRes = activeHardwareBands === 10 ? fullRes : fitTargetCurveWasm(targetCurve.freqs, targetCurve.db, activeHardwareBands, options);
+      if (fullRes?.preset?.bands?.length && hwRes?.preset?.bands?.length) {
+        finalBands = sanitizeBandsForDevice(hwRes.preset.bands);
+        finalPreamp = hwRes.preset.preamp;
+        referenceBands = JSON.parse(JSON.stringify(fullRes.preset.bands));
+        referencePreamp = fullRes.preset.preamp;
+        updateFitAccuracyBadge(hwRes.diff);
+      }
+    }
+
+    if (!finalBands) {
+      // Wave 4 fallback: LM-optimized decimation to the active hardware band budget
+      finalPreamp = preamp;
+      finalBands = activeHardwareBands === 10
+        ? sanitizeBandsForDevice(decimateBands(bands, activeHardwareBands))
+        : optimizeForHardware(bands, activeHardwareBands);
+      updateFitAccuracyBadge(null);
+    }
 
     currentPreset = {
       name: `${entry.name} (${entry.source})`,
       slug: entry.name.toLowerCase().replace(/[^a-z0-9]+/g, "_"),
       description: `AutoEq target optimization (source: ${entry.source}${isOfflineFallback ? " - Offline Snapshot" : ""})`,
-      preamp: Math.round(preamp * 10) / 10,
-      bands: optimizedBands,
+      preamp: Math.round(finalPreamp * 10) / 10,
+      bands: finalBands,
       fullBands: JSON.parse(JSON.stringify(bands)),
     };
 
     referenceTargetCurve = {
-      name: `${entry.name} (${bands.length}-Band Target)`,
-      preamp: Math.round(preamp * 10) / 10,
-      bands: JSON.parse(JSON.stringify(bands)),
+      name: `${entry.name} (${referenceBands.length}-Band Target)`,
+      preamp: Math.round(referencePreamp * 10) / 10,
+      bands: referenceBands,
     };
 
     document.querySelectorAll(".preset-card").forEach((c) => c.classList.remove("active"));
@@ -3042,14 +3113,57 @@ window.addEventListener("DOMContentLoaded", () => {
       let parsed = null;
       let isRawMeasurement = false;
 
-      // 1. Try WASM multi-format preset parser (Poweramp JSON, GraphicEQ, EqualizerAPO, Wavelet)
+      // 1. Try WASM detailed preset parser first (adds warnings + target_curve metadata)
       try {
-        const wasmRes = parseAnyPresetWasm(text);
-        if (wasmRes && wasmRes.bands && wasmRes.bands.length > 0) {
-          parsed = wasmRes;
+        const detailed = parsePresetDetailedWasm(text);
+        if (detailed && detailed.bands && detailed.bands.length > 0) {
+          if (Array.isArray(detailed.warnings) && detailed.warnings.length > 0) {
+            showToast(`Preset warning: ${detailed.warnings[0]}`);
+          }
+          parsed = detailed;
+
+          // Wave 4: fit any embedded target curve (array of [freq, db] pairs)
+          const curvePairs = detailed.target_curve;
+          if (Array.isArray(curvePairs) && curvePairs.length >= 2) {
+            try {
+              const { options } = getFitGuardrailOptions();
+              const freqs = curvePairs.map((p) => Number(p[0]));
+              const dbs = curvePairs.map((p) => Number(p[1]));
+              if (freqs.every(Number.isFinite) && dbs.every(Number.isFinite)) {
+                const fullFit = fitTargetCurveWasm(freqs, dbs, 10, options);
+                const hwRes = activeHardwareBands === 10 ? fullFit : fitTargetCurveWasm(freqs, dbs, activeHardwareBands, options);
+                if (fullFit?.preset?.bands?.length) {
+                  referenceTargetCurve = {
+                    name: `${file.name.replace(/\.[^/.]+$/, "")} (10-Band Target Fit)`,
+                    bands: JSON.parse(JSON.stringify(fullFit.preset.bands)),
+                    preamp: fullFit.preset.preamp,
+                  };
+                  showTargetOverlay = true;
+                  currentPreset.bands = sanitizeBandsForDevice(hwRes?.preset?.bands?.length ? hwRes.preset.bands : fullFit.preset.bands);
+                  currentPreset.fullBands = JSON.parse(JSON.stringify(fullFit.preset.bands));
+                  currentPreset.preamp = Math.round((hwRes?.preset?.preamp ?? fullFit.preset.preamp) * 10) / 10;
+                  updateFitAccuracyBadge(hwRes?.diff || null);
+                }
+              }
+            } catch (curveErr) {
+              console.warn("WASM target curve fit failed:", curveErr);
+            }
+          }
         }
       } catch (err) {
-        console.warn("WASM parseAnyPreset failed, attempting fallback:", err);
+        console.warn("WASM parsePresetDetailed failed, attempting fallback:", err);
+      }
+
+      // 1b. Fallback to WASM multi-format preset parser (Poweramp JSON, GraphicEQ, EqualizerAPO, Wavelet)
+      if (!parsed) {
+        try {
+          const wasmRes = parseAnyPresetWasm(text);
+          if (wasmRes && wasmRes.bands && wasmRes.bands.length > 0) {
+            parsed = wasmRes;
+          }
+        } catch (err) {
+          console.warn("WASM parseAnyPreset failed, attempting fallback:", err);
+        }
       }
 
       // 2. If not parsed, check if it is a raw frequency response measurement (Squiglink/REW CSV/TXT)
@@ -3241,6 +3355,53 @@ window.addEventListener("DOMContentLoaded", () => {
   const sliderToneFreq = document.getElementById("sliderToneFreq");
   const lblToneFreq = document.getElementById("lblToneFreq");
   const selToneMode = document.getElementById("selToneMode");
+
+  function markEarPeakNow() {
+    if (sweepInterval === null) return;
+    const currentFreq = sliderToneFreq ? parseFloat(sliderToneFreq.value) || 7000 : 7000;
+    const bands = currentPreset.bands;
+    if (!bands || bands.length === 0) return;
+
+    // Prefer a near-unity band that is not a Linkwitz-Riley (LSQ) shelf; else snap the closest band
+    let targetIdx = bands.findIndex((b) => b.type !== "LSQ" && Math.abs(b.gain || 0) < 0.05);
+    if (targetIdx === -1) {
+      targetIdx = bands.findIndex((b) => Math.abs(b.gain || 0) < 0.05);
+    }
+    if (targetIdx === -1) {
+      let minDiff = Infinity;
+      bands.forEach((b, i) => {
+        const diff = Math.abs(b.freq - currentFreq);
+        if (diff < minDiff) {
+          minDiff = diff;
+          targetIdx = i;
+        }
+      });
+      // Avoid band 0 if it is an LSQ shelf and there is any other band available
+      if (targetIdx === 0 && bands[0].type === "LSQ" && bands.length > 1) {
+        targetIdx = 1;
+      }
+    }
+
+    const notchFreq = Math.round(currentFreq);
+    bands[targetIdx] = { type: "PK", freq: notchFreq, gain: -2.5, q: 4.0, enabled: true };
+
+    resetMacroControls(currentPreset.bands);
+    buildControlsUI();
+    renderCurve();
+    triggerAutoApply();
+    showToast(`Notched ear-canal peak: -2.5 dB (Q 4.0) at ${notchFreq} Hz`);
+  }
+
+  document.getElementById("btnMarkEarPeak")?.addEventListener("click", markEarPeakNow);
+
+  document.addEventListener("keydown", (e) => {
+    if (e.code !== "Space" && e.key !== " ") return;
+    if (sweepInterval === null) return;
+    const tag = document.activeElement ? document.activeElement.tagName : "";
+    if (["INPUT", "TEXTAREA", "SELECT", "BUTTON"].includes(tag)) return;
+    e.preventDefault();
+    markEarPeakNow();
+  });
 
   function startSweepWithRange(modeKey) {
     const btnSweep = document.getElementById("btnToneSweep");
@@ -3517,4 +3678,173 @@ window.addEventListener("DOMContentLoaded", () => {
   } else {
     window.addEventListener("resize", () => renderCurve());
   }
+
+  // ── Wave 4: Music Audition & Loudness-Matched A/B Panel ──
+  (function initMusicAuditionPanel() {
+    let blindActive = false;
+    let musicLoaded = false;
+
+    function $(id) {
+      return document.getElementById(id);
+    }
+
+    function updateTrimLabel() {
+      const lbl = $("lblLoudnessTrim");
+      if (!lbl) return;
+      let trimDb = 0;
+      if (typeof audioAudition.getLoudnessTrimDb === "function") {
+        const raw = audioAudition.getLoudnessTrimDb();
+        if (Number.isFinite(raw)) trimDb = raw;
+      }
+      lbl.textContent = `Trim: ${trimDb.toFixed(1)} dB`;
+    }
+
+    function setAbButtons(eqActive) {
+      const btnEq = $("btnAbEq");
+      const btnByp = $("btnAbBypass");
+      if (btnEq) {
+        btnEq.classList.toggle("active", eqActive);
+        btnEq.setAttribute("aria-pressed", eqActive ? "true" : "false");
+      }
+      if (btnByp) {
+        btnByp.classList.toggle("active", !eqActive);
+        btnByp.setAttribute("aria-pressed", !eqActive ? "true" : "false");
+      }
+      updateTrimLabel();
+    }
+
+    function enablePlaybackControls(enable) {
+      ["btnMusicPlay", "btnAbEq", "btnAbBypass", "btnBlindTest"].forEach((id) => {
+        const btn = $(id);
+        if (btn) btn.disabled = !enable;
+      });
+    }
+
+    function sanitizeFileName(name) {
+      return String(name || "audio").replace(/[\u0000-\u001f<>:"/\\|?*]+/g, " ").trim() || "audio";
+    }
+
+    $("btnLoadMusicFile")?.addEventListener("click", () => {
+      $("fileInputMusic")?.click();
+    });
+
+    $("fileInputMusic")?.addEventListener("change", async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      try {
+        if (file.size > 100 * 1024 * 1024) {
+          showToast("Audio file exceeds the 100 MB limit — please choose a smaller track.");
+          e.target.value = "";
+          return;
+        }
+        const ctx = initSharedAudioContext();
+        const buf = await ctx.decodeAudioData(await file.arrayBuffer());
+        audioAudition.loadAudioBuffer(buf, file.name);
+        musicLoaded = true;
+        const dur = buf.duration || 0;
+        const mins = Math.floor(dur / 60);
+        const secs = Math.round(dur % 60);
+        const status = $("lblMusicStatus");
+        if (status) status.textContent = `${sanitizeFileName(file.name)} (${mins}:${String(secs).padStart(2, "0")})`;
+        enablePlaybackControls(true);
+        updateTrimLabel();
+        showToast(`Loaded audition track: ${sanitizeFileName(file.name)}`);
+      } catch (err) {
+        console.error("Music decode error:", err);
+        showToast(`Failed to load audio file: ${err.message}`);
+      } finally {
+        e.target.value = "";
+      }
+    });
+
+    $("btnCaptureTab")?.addEventListener("click", () => {
+      try {
+        audioAudition.startTabCapture();
+        const freeze = $("btnFreezeTabLoop");
+        if (freeze) freeze.disabled = false;
+        const status = $("lblMusicStatus");
+        if (status) status.textContent = "Capturing tab audio (RAM only)...";
+      } catch (err) {
+        console.error("Tab capture error:", err);
+        showToast(`Tab capture failed: ${err.message}`);
+      }
+    });
+
+    $("btnFreezeTabLoop")?.addEventListener("click", () => {
+      try {
+        audioAudition.freezeTabLoop();
+        musicLoaded = true;
+        const status = $("lblMusicStatus");
+        if (status) status.textContent = "Captured loop frozen (RAM only)";
+        enablePlaybackControls(true);
+        updateTrimLabel();
+      } catch (err) {
+        console.error("Freeze loop error:", err);
+        showToast(`Freeze loop failed: ${err.message}`);
+      }
+    });
+
+    $("btnMusicPlay")?.addEventListener("click", () => {
+      if (!musicLoaded) return;
+      const btn = $("btnMusicPlay");
+      const st = audioAudition.getState();
+      if (st.isMusicPlaying) {
+        audioAudition.stopMusicLoop();
+        if (btn) btn.textContent = "▶ Play Loop";
+        showToast("Music loop stopped.");
+      } else {
+        audioAudition.startMusicLoop();
+        if (btn) btn.textContent = "⏹ Stop Loop";
+        showToast("Looping audition audio (software EQ chain; hardware Double-EQ Guard stays active when flashing).");
+      }
+    });
+
+    $("btnAbEq")?.addEventListener("click", () => {
+      if (blindActive) {
+        audioAudition.setBlindChoice("A");
+      } else {
+        audioAudition.setAbMode("eq");
+      }
+      setAbButtons(true);
+    });
+
+    $("btnAbBypass")?.addEventListener("click", () => {
+      if (blindActive) {
+        audioAudition.setBlindChoice("B");
+      } else {
+        audioAudition.setAbMode("bypass");
+      }
+      setAbButtons(false);
+    });
+
+    $("btnBlindTest")?.addEventListener("click", () => {
+      blindActive = audioAudition.startBlindTrial();
+      const btnEq = $("btnAbEq");
+      const btnByp = $("btnAbBypass");
+      const reveal = $("btnBlindReveal");
+      if (btnEq) btnEq.textContent = "Option A";
+      if (btnByp) btnByp.textContent = "Option B";
+      if (reveal) reveal.style.display = "";
+      setAbButtons(false);
+      showToast("Blind A/B started — which option sounds better?");
+    });
+
+    $("btnBlindReveal")?.addEventListener("click", () => {
+      const wasEq = audioAudition.revealBlindTrial();
+      blindActive = false;
+      const btnEq = $("btnAbEq");
+      const btnByp = $("btnAbBypass");
+      const reveal = $("btnBlindReveal");
+      if (btnEq) btnEq.textContent = "EQ Active";
+      if (btnByp) btnByp.textContent = "Bypass (Stock)";
+      if (reveal) reveal.style.display = "none";
+      setAbButtons(true);
+      showToast(wasEq ? "Reveal: Option A was the EQ!" : "Reveal: Option B was the EQ!");
+    });
+
+    $("chkLoudnessMatch")?.addEventListener("change", (e) => {
+      audioAudition.setLoudnessMatchEnabled(e.target.checked);
+      updateTrimLabel();
+    });
+  })();
 });
