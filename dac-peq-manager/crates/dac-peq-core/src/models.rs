@@ -53,9 +53,9 @@ impl FromStr for FilterType {
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
         let clean = s.to_uppercase().replace(['-', ' '], "_");
         match clean.as_str() {
-            "PK" | "PEAK" | "PEAKING" => Ok(FilterType::Peaking),
-            "LSQ" | "LOW_SHELF" | "LOWSHELF" => Ok(FilterType::LowShelf),
-            "HSQ" | "HIGH_SHELF" | "HIGHSHELF" => Ok(FilterType::HighShelf),
+            "PK" | "PEAK" | "PEAKING" | "PEQ" => Ok(FilterType::Peaking),
+            "LSQ" | "LOW_SHELF" | "LOWSHELF" | "LS" | "LSC" => Ok(FilterType::LowShelf),
+            "HSQ" | "HIGH_SHELF" | "HIGHSHELF" | "HS" | "HSC" => Ok(FilterType::HighShelf),
             _ => Ok(FilterType::Bypass),
         }
     }

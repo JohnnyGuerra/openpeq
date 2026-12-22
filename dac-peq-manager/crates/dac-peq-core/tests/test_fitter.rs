@@ -124,6 +124,7 @@ fn test_greedy_accumulation_reduces_rms_on_multi_peak_curve() {
         correction_amount: 1.0,
         anchor_shelves: false,
         fs: 48_000.0,
+        ..FitOptions::default()
     };
 
     let preset = fit_measurement_with_options(&raw_text, StandardTarget::IefNeutral, 5, &opts)
@@ -175,6 +176,7 @@ fn test_upper_limit_hz_prevents_corrections_above_limit() {
         correction_amount: 1.0,
         anchor_shelves: true,
         fs: 48_000.0,
+        ..FitOptions::default()
     };
 
     let preset = fit_measurement_with_options(&raw_text, StandardTarget::IefNeutral, 5, &opts)
@@ -219,6 +221,7 @@ fn test_max_boost_zero_cuts_only_mode() {
         correction_amount: 1.0,
         anchor_shelves: true,
         fs: 48_000.0,
+        ..FitOptions::default()
     };
 
     let preset = fit_measurement_with_options(&raw_text, StandardTarget::IefNeutral, 5, &opts)
@@ -269,6 +272,7 @@ fn test_smoothing_oct_attenuates_narrow_spike() {
         correction_amount: 1.0,
         anchor_shelves: false,
         fs: 48_000.0,
+        ..FitOptions::default()
     };
     let smoothed_opts = FitOptions {
         smoothing_oct: 0.5,
@@ -316,6 +320,7 @@ fn test_negative_correction_amount_inverts_direction() {
         correction_amount: 1.0,
         anchor_shelves: false,
         fs: 48_000.0,
+        ..FitOptions::default()
     };
     let neg_opts = FitOptions {
         correction_amount: -1.0,
@@ -339,5 +344,110 @@ fn test_negative_correction_amount_inverts_direction() {
     assert!(
         neg_resp_3k > 3.0,
         "Expected negative correction_amount (-1.0) to boost +6 dB bump at 3 kHz, got {neg_resp_3k:.2} dB"
+    );
+}
+
+#[test]
+fn test_lm_optimizer_beats_heuristic_on_10_to_5_decimation() {
+    // Realistic 10-band IEM preset: gentle bass shelf, mids, 3 kHz gain and treble shelf
+    use dac_peq_core::models::BiquadBand;
+    use dac_peq_core::optimizer::optimize_bands_lm;
+
+    let bands = vec![
+        BiquadBand::new(FilterType::LowShelf, 100.0, 3.5, 0.707),
+        BiquadBand::new(FilterType::Peaking, 250.0, -1.5, 1.0),
+        BiquadBand::new(FilterType::Peaking, 600.0, 1.5, 1.4),
+        BiquadBand::new(FilterType::Peaking, 1_200.0, 2.5, 1.4),
+        BiquadBand::new(FilterType::Peaking, 2_500.0, 4.0, 1.4),
+        BiquadBand::new(FilterType::Peaking, 3_500.0, 3.0, 2.0),
+        BiquadBand::new(FilterType::Peaking, 5_000.0, -2.0, 2.0),
+        BiquadBand::new(FilterType::Peaking, 8_000.0, 2.5, 1.5),
+        BiquadBand::new(FilterType::Peaking, 11_000.0, 1.5, 2.0),
+        BiquadBand::new(FilterType::HighShelf, 15_000.0, -3.0, 0.707),
+    ];
+
+    let (out, diff) = optimize_bands_lm(&bands, 5, 48_000.0);
+    assert_eq!(out.len(), 5, "Decimation to 5 bands must return exactly 5 bands");
+    assert!(
+        diff.rms_db < 0.8,
+        "LM-optimized 10-to-5 decimation should keep RMS below 0.8 dB, got {:.2} dB",
+        diff.rms_db
+    );
+}
+
+#[test]
+fn test_bidirectional_boost_slope_guard_limits_narrow_dip_boost() {
+    use dac_peq_core::fitter::apply_bidirectional_boost_slope_limit;
+
+    // Dense logarithmic grid from 20 Hz to 20 kHz
+    let n = 600;
+    let freqs: Vec<f64> = (0..n)
+        .map(|i| 20.0 * (1_000.0f64).powf(i as f64 / (n - 1) as f64))
+        .collect();
+
+    // Delta: broad -6 dB bass deficit (20..120 Hz) plus a sharp -12 dB dip at 4 kHz
+    let mut delta: Vec<f64> = freqs
+        .iter()
+        .map(|&f| {
+            let bass = if f < 100.0 {
+                6.0
+            } else {
+                let oct_above = (f / 100.0).log2();
+                6.0 * (1.0 - oct_above).max(0.0)
+            };
+            let dip = -12.0 * (-((f / 4_000.0).log2() / 0.05).powi(2)).exp();
+            bass + dip
+        })
+        .collect();
+
+    apply_bidirectional_boost_slope_limit(&freqs, &mut delta, 36.0);
+
+    // The narrow 4 kHz dip must NOT be filled with an extreme boost
+    let narrow_boost = delta
+        .iter()
+        .zip(freqs.iter())
+        .filter(|(_, &f)| (3_500.0..=4_500.0).contains(&f))
+        .map(|(&d, _)| d)
+        .fold(f64::NEG_INFINITY, f64::max);
+    assert!(
+        narrow_boost < 7.0,
+        "Slope guard should cap narrow dip boost well below 12 dB, got {narrow_boost:.2} dB"
+    );
+
+    // The broad 20 Hz bass deficit boost must stay intact
+    let bass_boost = delta[0];
+    assert!(
+        bass_boost >= 5.5,
+        "Broad 20 Hz bass boost should be preserved by the slope guard, got {bass_boost:.2} dB"
+    );
+}
+
+#[test]
+fn test_fit_target_curve_graphiceq_direct() {
+    use dac_peq_core::fitter::fit_target_curve_with_options;
+
+    // 121-point curve: 20 Hz to ~20.5 kHz in 1/12-oct steps
+    let freqs: Vec<f64> = (0..=120).map(|i| 20.0 * 2.0f64.powf(i as f64 / 12.0)).collect();
+
+    // Smooth low-shelf boost + mid cut + treble peak (GraphicEQ-like target)
+    let db: Vec<f64> = freqs
+        .iter()
+        .map(|&f| {
+            let low_shelf = 4.5 / (1.0 + (f / 150.0).powi(2));
+            let mid_cut = -3.0 * (-((f / 1_000.0).log2() / 0.8).powi(2)).exp();
+            let treble_peak = 4.0 * (-((f / 9_000.0).log2() / 0.7).powi(2)).exp();
+            low_shelf + mid_cut + treble_peak
+        })
+        .collect();
+
+    let (preset, diff) = fit_target_curve_with_options(&freqs, &db, 5, &FitOptions::default())
+        .expect("Direct target-curve fit should succeed");
+
+    assert_eq!(preset.bands.len(), 5);
+    assert!(preset.preamp <= 0.0, "Preamp must be non-positive, got {:.2}", preset.preamp);
+    assert!(
+        diff.rms_db < 1.2,
+        "Direct target-curve fit should track curve within 1.2 dB RMS, got {:.2} dB",
+        diff.rms_db
     );
 }

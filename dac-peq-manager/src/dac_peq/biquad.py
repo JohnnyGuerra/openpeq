@@ -24,6 +24,95 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Sequence, Tuple
 
 
+DB_PER_LN = 10.0 / math.log(10.0)
+
+
+def warp_freq(f: float, fs: float = 48000.0) -> float:
+    """Squared bilinear frequency warp: x = tan^2(pi * f / fs)."""
+    if f <= 0.0 or fs <= 0.0:
+        return 0.0
+    if f >= fs * 0.5:
+        return math.inf
+    return math.tan(math.pi * f / fs) ** 2
+
+
+def _warped_band_params(
+    filter_type: str, freq: float, gain_db: float, q: float, fs: float
+) -> Tuple[int, float, float, float, float, float, float, float, float]:
+    """Return precomputed warped-bilinear parameters (concept from EduardR02/unveil-eq, MIT)."""
+    safe_fs = fs if math.isfinite(fs) and fs > 0.0 else 48000.0
+    freq_clamped = max(10.0, min(float(freq), safe_fs * 0.499))
+    q_clamped = max(0.01, float(q))
+    ftype = str(filter_type or "PK").upper().replace("-", "_").replace(" ", "_")
+    if ftype in ("PK", "PEAK", "PEAKING", "PEQ"):
+        direction = 0
+    elif ftype in ("LSQ", "LOW_SHELF", "LOWSHELF", "LS", "LSC"):
+        direction = 1
+    elif ftype in ("HSQ", "HIGH_SHELF", "HIGHSHELF", "HS", "HSC"):
+        direction = -1
+    else:
+        direction = 2
+    center = warp_freq(freq_clamped, safe_fs)
+    inv_center = (1.0 / center) if (center > 0.0 and math.isfinite(center)) else 0.0
+    gain = float(gain_db)
+    a = 10.0 ** (gain / 20.0)
+    v = 1.0 / (q_clamped * q_clamped)
+    va = v * a
+    via = v / a
+    root = math.sqrt(a)
+    b = (v - 2.0) * root
+    return (direction, center, inv_center, a, va, via, b, gain, gain * 0.5)
+
+
+def _warped_band_db(params: Tuple[int, float, float, float, float, float, float, float, float], x: float) -> float:
+    direction, _center, inv_center, a, va, via, b, gain, half_gain = params
+    if direction == 2 or gain == 0.0:
+        return 0.0
+    if x <= 0.0:
+        return gain if direction == 1 else 0.0
+    if math.isinf(x):
+        return gain if direction == -1 else 0.0
+    y = x * inv_center
+    if direction == 0:
+        d1 = 1.0 - y
+        c = d1 * d1
+        n = c + va * y
+        m = c + via * y
+        if m <= 0.0 or n <= 0.0:
+            return 0.0
+        return DB_PER_LN * math.log(n / m)
+    y2 = y * y
+    t = b * y
+    n = y2 + t + a
+    m = a * y2 + t + 1.0
+    if m <= 0.0 or n <= 0.0:
+        return 0.0
+    return half_gain + direction * DB_PER_LN * math.log(n / m)
+
+
+def _warped_band_turning_points(
+    params: Tuple[int, float, float, float, float, float, float, float, float]
+) -> List[float]:
+    direction, center, _inv_center, a, _va, _via, b, gain, _half_gain = params
+    if direction == 2 or gain == 0.0:
+        return []
+    out: List[float] = []
+    if direction == 0:
+        if math.isfinite(center) and center > 0.0:
+            out.append(center / (1.0 + center))
+    elif b < 0.0:
+        c = -(1.0 + a) / b
+        if c >= 1.0:
+            r = c + math.sqrt(c * c - 1.0)
+            x1 = center / r
+            x2 = center * r
+            if math.isfinite(x1) and x1 > 0.0:
+                out.append(x1 / (1.0 + x1))
+            if math.isfinite(x2) and x2 > 0.0:
+                out.append(x2 / (1.0 + x2))
+    return out
+
+
 @dataclass
 class BiquadCoeffs:
     """Normalized RBJ Biquad coefficients (normalized by a0 so a0=1.0)."""
@@ -39,31 +128,9 @@ class BiquadCoeffs:
     filter_type: str
 
     def response_at(self, f: float) -> float:
-        """Compute magnitude response in dB at frequency f (Hz)."""
-        w = 2.0 * math.pi * f / self.fs
-        # z^-1 = e^(-j*w) = cos(w) - j*sin(w)
-        # z^-2 = e^(-2j*w) = cos(2*w) - j*sin(2*w)
-        cos_w = math.cos(w)
-        sin_w = math.sin(w)
-        cos_2w = math.cos(2.0 * w)
-        sin_2w = math.sin(2.0 * w)
-
-        num_re = self.b0 + self.b1 * cos_w + self.b2 * cos_2w
-        num_im = -self.b1 * sin_w - self.b2 * sin_2w
-
-        den_re = 1.0 + self.a1 * cos_w + self.a2 * cos_2w
-        den_im = -self.a1 * sin_w - self.a2 * sin_2w
-
-        num_mag2 = num_re * num_re + num_im * num_im
-        den_mag2 = den_re * den_re + den_im * den_im
-
-        if den_mag2 <= 1e-12:
-            return 0.0
-
-        mag2 = num_mag2 / den_mag2
-        if mag2 <= 1e-12:
-            return -120.0
-        return 10.0 * math.log10(mag2)
+        """Compute magnitude response in dB at frequency f (Hz) via warped-bilinear form."""
+        params = _warped_band_params(self.filter_type, self.freq, self.gain_db, self.q, self.fs)
+        return _warped_band_db(params, warp_freq(f, self.fs))
 
 
 def calculate_rbj_biquad(
@@ -187,12 +254,71 @@ def calculate_peak_composite_gain(
     fs: float = 48000.0,
     points: int = 500,
 ) -> float:
-    """Compute the maximum composite filter gain in dB across 20 Hz - 20 kHz (without preamp)."""
-    if not bands:
+    """Compute the exact continuous maximum composite filter gain in dB across 20 Hz - 20 kHz
+    (without preamp) using interval branch-and-bound split at every band's turning points.
+    """
+    _ = points
+    warped = [
+        _warped_band_params(b["type"], b["freq"], b["gain"], b["q"], fs)
+        for b in bands
+        if b.get("enabled", True) is not False
+        and str(b.get("type", "PK")).upper() != "BYPASS"
+        and abs(float(b.get("gain", 0.0))) > 0.0
+    ]
+    warped = [w for w in warped if w[0] != 2]
+    if not warped:
         return 0.0
-    frequencies = generate_log_frequencies(20.0, 20000.0, points)
-    curve = compute_composite_response(bands, 0.0, frequencies, fs=fs)
-    return max(curve)
+
+    safe_fs = fs if math.isfinite(fs) and fs > 0.0 else 48000.0
+
+    def to_u(x: float) -> float:
+        return 1.0 if math.isinf(x) else x / (1.0 + x)
+
+    u_lo = to_u(warp_freq(20.0, safe_fs))
+    u_hi = to_u(warp_freq(min(20000.0, safe_fs * 0.499), safe_fs))
+
+    edges: List[float] = [u_lo, u_hi]
+    for w in warped:
+        for u in _warped_band_turning_points(w):
+            if u_lo < u < u_hi:
+                edges.append(u)
+    edges.sort()
+    deduped: List[float] = []
+    for e in edges:
+        if not deduped or abs(e - deduped[-1]) > 1e-15:
+            deduped.append(e)
+
+    best_peak = -math.inf
+
+    def visit(lo: float, hi: float, depth: int) -> None:
+        nonlocal best_peak
+        x_lo = math.inf if lo >= 1.0 else lo / (1.0 - lo)
+        x_hi = math.inf if hi >= 1.0 else hi / (1.0 - hi)
+        left_sum = 0.0
+        right_sum = 0.0
+        bound = 0.0
+        for w in warped:
+            a = _warped_band_db(w, x_lo)
+            b = _warped_band_db(w, x_hi)
+            left_sum += a
+            right_sum += b
+            bound += a if a >= b else b
+        if left_sum > best_peak:
+            best_peak = left_sum
+        if right_sum > best_peak:
+            best_peak = right_sum
+        if bound <= best_peak + 1e-4 or depth >= 40 or (hi - lo) <= 1e-13:
+            return
+        mid = 0.5 * (lo + hi)
+        if mid == lo or mid == hi:
+            return
+        visit(lo, mid, depth + 1)
+        visit(mid, hi, depth + 1)
+
+    for i in range(len(deduped) - 1):
+        visit(deduped[i], deduped[i + 1], 0)
+
+    return best_peak if math.isfinite(best_peak) else 0.0
 
 
 def calculate_recommended_preamp(

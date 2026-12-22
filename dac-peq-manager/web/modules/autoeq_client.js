@@ -4,6 +4,11 @@
  * works 100% offline or when GitHub Raw is unreachable.
  */
 
+import {
+  parseAutoEqBinaryCatalog,
+  getCurveFromBinaryCatalog,
+} from "./autoeq_binary.js";
+
 export const AUTOEQ_INDEX_URL = "https://raw.githubusercontent.com/jaakkopasanen/AutoEq/master/results/INDEX.md";
 export const AUTOEQ_RAW_BASE = "https://raw.githubusercontent.com/jaakkopasanen/AutoEq/master/results";
 
@@ -281,7 +286,30 @@ export const OFFLINE_AUTOEQ_FALLBACK = [
 ];
 
 let cachedEntries = null;
+let cachedBinaryCatalog = null;
 let isFetching = false;
+
+/**
+ * Load the compact SHA-256 verified offline AutoEq binary catalog (6,000+ models).
+ * Returns parsed catalog or `null` if unavailable.
+ */
+export async function loadOfflineBinaryCatalog(baseUrl = "./data") {
+  if (cachedBinaryCatalog) return cachedBinaryCatalog;
+  if (typeof fetch !== "function") return null;
+  try {
+    const [namesRes, binRes] = await Promise.all([
+      fetch(`${baseUrl}/autoeq.txt`),
+      fetch(`${baseUrl}/autoeq.bin`),
+    ]);
+    if (!namesRes.ok || !binRes.ok) return null;
+    const [namesText, binBuf] = await Promise.all([namesRes.text(), binRes.arrayBuffer()]);
+    cachedBinaryCatalog = parseAutoEqBinaryCatalog(namesText, binBuf);
+    return cachedBinaryCatalog;
+  } catch (err) {
+    console.warn("Offline AutoEq binary catalog unavailable:", err?.message || "fetch error");
+    return null;
+  }
+}
 
 export async function loadAutoEqDatabase(onFallbackNotice = null) {
   if (cachedEntries) return cachedEntries;
@@ -289,6 +317,19 @@ export async function loadAutoEqDatabase(onFallbackNotice = null) {
 
   isFetching = true;
   try {
+    // Prefer bundled offline binary catalog for instant, zero-network access.
+    const binCat = await loadOfflineBinaryCatalog("./data");
+    if (binCat && binCat.count > 0) {
+      const binEntries = binCat.names.map((name, i) => ({
+        name,
+        source: "AutoEq Offline",
+        binaryIndex: i,
+        isBinaryCurve: true,
+      }));
+      cachedEntries = binEntries;
+      return binEntries;
+    }
+
     const res = await fetch(AUTOEQ_INDEX_URL);
     if (!res.ok) throw new Error(`HTTP error ${res.status}`);
     const text = await res.text();
@@ -326,8 +367,8 @@ export function searchAutoEqEntries(entries, query, sourceFilter = "", maxResult
   const matched = [];
 
   for (const e of entries) {
-    const nameLower = e.name.toLowerCase();
-    const srcLower = e.source.toLowerCase();
+    const nameLower = String(e.name || "").toLowerCase();
+    const srcLower = String(e.source || "").toLowerCase();
 
     if (srcFilterLower && !srcLower.includes(srcFilterLower)) continue;
     if (words.every((w) => nameLower.includes(w) || srcLower.includes(w))) {
@@ -385,6 +426,17 @@ export function parseAutoEqReadme(text) {
 }
 
 export async function fetchAndParseAutoEqPreset(entry) {
+  if (entry?.isBinaryCurve && cachedBinaryCatalog) {
+    const { freqs, db } = getCurveFromBinaryCatalog(cachedBinaryCatalog, entry.binaryIndex);
+    return {
+      preamp: 0.0,
+      bands: [],
+      targetCurve: { freqs: Array.from(freqs), db: Array.from(db) },
+      isOfflineBinary: true,
+      isOfflineFallback: false,
+    };
+  }
+
   // Check if entry already has embedded offline bands or matches an offline fallback entry
   const fallbackMatch =
     (entry.bands && entry.bands.length > 0 ? entry : null) ||

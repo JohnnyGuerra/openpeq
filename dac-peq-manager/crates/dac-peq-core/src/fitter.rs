@@ -1,10 +1,9 @@
 use serde::{Deserialize, Serialize};
 
-use crate::biquad::{
-    calculate_rbj_biquad, calculate_recommended_preamp, compute_composite_response,
-};
+use crate::biquad::{calculate_recommended_preamp, compute_composite_response};
 use crate::error::{DacError, Result};
-use crate::models::{BiquadBand, FilterType, PeqPreset};
+use crate::models::{BiquadBand, CurveDifference, FilterType, PeqPreset};
+use crate::peq_fit::{fit_curve_lm, LmFitConfig};
 
 pub const DEFAULT_FS: f64 = 48000.0;
 pub const LOW_SHELF_FC_MIN: f64 = 40.0;
@@ -22,6 +21,11 @@ pub struct FitOptions {
     pub correction_amount: f64,
     pub anchor_shelves: bool,
     pub fs: f64,
+    /// Progressively widen smoothing above 3.5 kHz (only active when `smoothing_oct > 0`).
+    pub adaptive_treble_smoothing: bool,
+    /// Bidirectional cap on positive correction slope (dB/oct) to avoid boosting narrow dips.
+    /// Set `<= 0.0` to disable.
+    pub max_boost_slope_db_per_oct: f64,
 }
 
 impl Default for FitOptions {
@@ -33,6 +37,8 @@ impl Default for FitOptions {
             correction_amount: 1.0,
             anchor_shelves: true,
             fs: DEFAULT_FS,
+            adaptive_treble_smoothing: true,
+            max_boost_slope_db_per_oct: 36.0,
         }
     }
 }
@@ -64,6 +70,11 @@ impl FitOptions {
         } else {
             DEFAULT_FS
         };
+        let max_boost_slope_db_per_oct = if self.max_boost_slope_db_per_oct.is_finite() {
+            self.max_boost_slope_db_per_oct.clamp(0.0, 120.0)
+        } else {
+            36.0
+        };
 
         Self {
             upper_limit_hz,
@@ -72,6 +83,8 @@ impl FitOptions {
             correction_amount,
             anchor_shelves: self.anchor_shelves,
             fs,
+            adaptive_treble_smoothing: self.adaptive_treble_smoothing,
+            max_boost_slope_db_per_oct,
         }
     }
 }
@@ -212,6 +225,80 @@ fn smooth_curve_log_octave(freqs: &[f64], values: &[f64], smoothing_oct: f64) ->
     out
 }
 
+/// Frequency-adaptive Gaussian smoothing: widens smoothly from `base_smoothing_oct`
+/// below 3.5 kHz toward `max(base_smoothing_oct, 0.4)` above 7.0 kHz where fit/pinna vary.
+fn smooth_curve_adaptive_log_octave(
+    freqs: &[f64],
+    values: &[f64],
+    base_smoothing_oct: f64,
+) -> Vec<f64> {
+    if base_smoothing_oct <= 0.0 || freqs.len() != values.len() || values.len() <= 1 {
+        return values.to_vec();
+    }
+    let treble_fwhm = base_smoothing_oct.max(0.4);
+    let log2_freqs: Vec<f64> = freqs.iter().map(|&f| f.log2()).collect();
+    let mut out = Vec::with_capacity(values.len());
+    for i in 0..values.len() {
+        let t = ((freqs[i] / 3500.0).log2()).clamp(0.0, 1.0);
+        let high = t * t * (3.0 - 2.0 * t);
+        let fwhm = base_smoothing_oct + (treble_fwhm - base_smoothing_oct) * high;
+        let sigma = fwhm / 2.354820045;
+        let two_sigma_sq = 2.0 * sigma * sigma;
+        let cutoff = 3.0 * sigma;
+        let center = log2_freqs[i];
+        let mut weighted_sum = 0.0;
+        let mut weight_total = 0.0;
+        for j in 0..values.len() {
+            let delta = (log2_freqs[j] - center).abs();
+            if delta > cutoff {
+                continue;
+            }
+            let w = (-(delta * delta) / two_sigma_sq).exp();
+            weighted_sum += values[j] * w;
+            weight_total += w;
+        }
+        out.push(if weight_total > 0.0 {
+            weighted_sum / weight_total
+        } else {
+            values[i]
+        });
+    }
+    out
+}
+
+/// Bidirectional slope limiter on positive boosts (concept from EduardR02/unveil-eq `diamond.ts`, MIT).
+/// Prevents filling narrow ear-canal/coupler dips with extreme boosts while leaving cuts
+/// and broad bass deficits intact.
+pub fn apply_bidirectional_boost_slope_limit(
+    freqs: &[f64],
+    delta: &mut [f64],
+    max_slope_db_per_oct: f64,
+) {
+    if max_slope_db_per_oct <= 0.0 || freqs.len() != delta.len() || delta.len() < 2 {
+        return;
+    }
+    for i in 1..delta.len() {
+        if freqs[i] <= freqs[i - 1] || freqs[i - 1] <= 0.0 {
+            continue;
+        }
+        let oct = (freqs[i] / freqs[i - 1]).log2();
+        let cap = delta[i - 1].max(0.0) + max_slope_db_per_oct * oct;
+        if delta[i] > cap {
+            delta[i] = cap;
+        }
+    }
+    for i in (0..delta.len() - 1).rev() {
+        if freqs[i + 1] <= freqs[i] || freqs[i] <= 0.0 {
+            continue;
+        }
+        let oct = (freqs[i + 1] / freqs[i]).log2();
+        let cap = delta[i + 1].max(0.0) + max_slope_db_per_oct * oct;
+        if delta[i] > cap {
+            delta[i] = cap;
+        }
+    }
+}
+
 /// Smooth cosine taper from 1.0 at `upper_limit_hz` to 0.0 one-third octave above `upper_limit_hz`.
 fn upper_limit_taper(freq: f64, upper_limit_hz: f64) -> f64 {
     if freq <= upper_limit_hz {
@@ -225,7 +312,134 @@ fn upper_limit_taper(freq: f64, upper_limit_hz: f64) -> f64 {
     0.5 * (1.0 + (std::f64::consts::PI * t).cos())
 }
 
-/// Fits a parametric EQ preset to match a measured frequency response to a target curve.
+/// Pad fitted bands up to `target_count`, sort `[LowShelf, Peaking..., HighShelf]`, and reindex.
+fn finalize_fitted_bands(mut filters: Vec<BiquadBand>, target_count: usize, upper_limit_hz: f64) -> Vec<BiquadBand> {
+    let pad_freqs: [f64; 10] = [105.0, 250.0, 500.0, 1000.0, 2000.0, 3500.0, 5000.0, 8000.0, 12500.0, 16000.0];
+    while filters.len() < target_count {
+        let mut chosen = 1000.0f64.min(upper_limit_hz);
+        for &pf in &pad_freqs {
+            if pf <= upper_limit_hz
+                && !filters.iter().any(|b| (b.freq.max(20.0).log10() - pf.log10()).abs() < 0.08)
+            {
+                chosen = pf;
+                break;
+            }
+        }
+        filters.push(BiquadBand::new(FilterType::Peaking, chosen, 0.0, 1.414));
+    }
+    let filter_rank = |ft: FilterType| -> u8 {
+        match ft {
+            FilterType::LowShelf => 0,
+            FilterType::Peaking | FilterType::Bypass => 1,
+            FilterType::HighShelf => 2,
+        }
+    };
+    filters.sort_by(|a, b| {
+        filter_rank(a.filter_type)
+            .cmp(&filter_rank(b.filter_type))
+            .then_with(|| a.freq.partial_cmp(&b.freq).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    for (i, b) in filters.iter_mut().enumerate() {
+        b.index = Some(i + 1);
+    }
+    filters
+}
+
+/// Fit an arbitrary EQ target curve (e.g., GraphicEQ, stereo-averaged APO, or offline AutoEq bin)
+/// directly into `target_bands` hardware biquads using joint Levenberg-Marquardt optimization.
+pub fn fit_target_curve_with_options(
+    freqs: &[f64],
+    target_db: &[f64],
+    target_bands: usize,
+    options: &FitOptions,
+) -> Result<(PeqPreset, CurveDifference)> {
+    if freqs.len() < 2 || freqs.len() != target_db.len() {
+        return Err(DacError::Parse(
+            "Target curve requires matching frequency and dB slices with at least 2 points".to_string(),
+        ));
+    }
+    let opts = options.sanitized();
+    let target_count = target_bands.clamp(1, 32);
+    let raw_points: Vec<FreqPoint> = freqs
+        .iter()
+        .zip(target_db.iter())
+        .filter(|(&f, &d)| f.is_finite() && d.is_finite() && (10.0..=24000.0).contains(&f))
+        .map(|(&freq, &db)| FreqPoint { freq, db })
+        .collect();
+    if raw_points.len() < 2 {
+        return Err(DacError::Parse("Target curve contained fewer than 2 valid points".to_string()));
+    }
+
+    let grid = generate_autoeq_grid();
+    let mut delta = interpolate_curve(&raw_points, &grid);
+    for (i, &f) in grid.iter().enumerate() {
+        let taper = upper_limit_taper(f, opts.upper_limit_hz);
+        delta[i] *= opts.correction_amount * taper;
+    }
+    if opts.max_boost_slope_db_per_oct > 0.0 && opts.correction_amount >= 0.0 {
+        apply_bidirectional_boost_slope_limit(&grid, &mut delta, opts.max_boost_slope_db_per_oct);
+    }
+
+    let lm_cfg = LmFitConfig {
+        fs: opts.fs,
+        max_filters: target_count,
+        upper_limit_hz: opts.upper_limit_hz,
+        min_gain_db: -12.0,
+        max_boost_db: opts.max_boost_db,
+        min_q: 0.4,
+        max_q: 10.0,
+        anchor_shelves: opts.anchor_shelves,
+        tolerance_db: 0.15,
+        overlap_weight: 0.001,
+    };
+    let result = fit_curve_lm(&grid, &delta, &lm_cfg);
+    let bands = finalize_fitted_bands(result.bands, target_count, opts.upper_limit_hz);
+    let preamp = calculate_recommended_preamp(&bands, 0.5, opts.fs);
+
+    let fitted_curve = compute_composite_response(&bands, 0.0, &grid, opts.fs);
+    let mut sum_sq = 0.0;
+    let mut pinna_sum_sq = 0.0;
+    let mut pinna_count = 0usize;
+    let mut max_diff = 0.0_f64;
+    let mut max_freq = 1000.0_f64;
+    let mut count = 0usize;
+    for (i, &f) in grid.iter().enumerate() {
+        if f > opts.upper_limit_hz {
+            continue;
+        }
+        let d = fitted_curve[i] - delta[i];
+        sum_sq += d * d;
+        count += 1;
+        if d.abs() > max_diff.abs() {
+            max_diff = d;
+            max_freq = f;
+        }
+        if (2000.0..=4000.0).contains(&f) {
+            pinna_sum_sq += d * d;
+            pinna_count += 1;
+        }
+    }
+    let diff = CurveDifference {
+        rms_db: (((if count > 0 { (sum_sq / count as f64).sqrt() } else { 0.0 }) * 100.0).round()) / 100.0,
+        max_diff_db: (max_diff * 100.0).round() / 100.0,
+        max_diff_freq: (max_freq * 10.0).round() / 10.0,
+        pinna_rms_db: (((if pinna_count > 0 { (pinna_sum_sq / pinna_count as f64).sqrt() } else { 0.0 }) * 100.0).round()) / 100.0,
+    };
+
+    Ok((
+        PeqPreset {
+            name: "Fitted Target Curve".to_string(),
+            description: Some(format!("LM-fitted {target_count}-band profile (RMS {:.2} dB)", diff.rms_db)),
+            preamp,
+            slot_id: None,
+            bands,
+            full_bands: None,
+        },
+        diff,
+    ))
+}
+
+/// Fits a parametric EQ preset to a measured frequency response to a target curve.
 pub fn fit_measurement_to_target(
     measurement_text: &str,
     target: StandardTarget,
@@ -241,7 +455,8 @@ pub fn fit_measurement_to_target(
     fit_measurement_with_options(measurement_text, target, target_bands, &options)
 }
 
-/// Fits a parametric EQ preset to a target curve with configurable EffeTune-style options.
+/// Fits a parametric EQ preset to a target curve using adaptive smoothing, bidirectional
+/// boost-slope guarding, and joint Levenberg-Marquardt optimization.
 pub fn fit_measurement_with_options(
     measurement_text: &str,
     target: StandardTarget,
@@ -254,7 +469,11 @@ pub fn fit_measurement_with_options(
 
     let grid = generate_autoeq_grid();
     let meas_interp = interpolate_curve(&meas_raw, &grid);
-    let mut meas_grid = smooth_curve_log_octave(&grid, &meas_interp, opts.smoothing_oct);
+    let mut meas_grid = if opts.adaptive_treble_smoothing && opts.smoothing_oct > 0.0 {
+        smooth_curve_adaptive_log_octave(&grid, &meas_interp, opts.smoothing_oct)
+    } else {
+        smooth_curve_log_octave(&grid, &meas_interp, opts.smoothing_oct)
+    };
     let target_grid = interpolate_curve(&target_raw, &grid);
 
     // Normalize at 1kHz region (800 Hz - 1200 Hz)
@@ -271,385 +490,44 @@ pub fn fit_measurement_with_options(
         *v += offset;
     }
 
-    // Build effective target incorporating correction_amount and smooth upper_limit_hz taper
-    let effective_target: Vec<f64> = grid
+    // Build desired correction delta incorporating correction_amount and smooth upper_limit_hz taper.
+    let mut desired_delta: Vec<f64> = grid
         .iter()
         .enumerate()
         .map(|(i, &f)| {
             let taper = upper_limit_taper(f, opts.upper_limit_hz);
-            let desired_delta = (target_grid[i] - meas_grid[i]) * opts.correction_amount * taper;
-            meas_grid[i] + desired_delta
+            (target_grid[i] - meas_grid[i]) * opts.correction_amount * taper
         })
         .collect();
+    if opts.max_boost_slope_db_per_oct > 0.0 && opts.correction_amount >= 0.0 {
+        apply_bidirectional_boost_slope_limit(&grid, &mut desired_delta, opts.max_boost_slope_db_per_oct);
+    }
 
-    let bands = run_greedy_filter_fitting(
-        &grid,
-        &meas_grid,
-        &effective_target,
-        target_bands,
-        &opts,
-    );
+    let target_count = target_bands.clamp(1, 15);
+    let lm_cfg = LmFitConfig {
+        fs: opts.fs,
+        max_filters: target_count,
+        upper_limit_hz: opts.upper_limit_hz,
+        min_gain_db: -12.0,
+        max_boost_db: opts.max_boost_db,
+        min_q: 0.4,
+        max_q: 10.0,
+        anchor_shelves: opts.anchor_shelves,
+        tolerance_db: 0.15,
+        overlap_weight: 0.001,
+    };
+    let result = fit_curve_lm(&grid, &desired_delta, &lm_cfg);
+    let bands = finalize_fitted_bands(result.bands, target_count, opts.upper_limit_hz);
     let preamp = calculate_recommended_preamp(&bands, 0.5, opts.fs);
 
     Ok(PeqPreset {
         name: "AutoEq Fitted Profile".to_string(),
-        description: Some(format!("Client-side fitted {target_bands}-band profile")),
+        description: Some(format!("Client-side LM-fitted {target_bands}-band profile")),
         preamp,
         slot_id: None,
         bands,
         full_bands: None,
     })
-}
-
-fn run_greedy_filter_fitting(
-    freqs: &[f64],
-    meas: &[f64],
-    target: &[f64],
-    max_filters: usize,
-    opts: &FitOptions,
-) -> Vec<BiquadBand> {
-    let target_count = max_filters.clamp(1, 15);
-    let mut filters: Vec<BiquadBand> = Vec::new();
-    let allow_high_shelf = opts.anchor_shelves && opts.upper_limit_hz >= HIGH_SHELF_FC_MIN;
-
-    let mut current_meas = meas.to_vec();
-
-    // 1. Anchor shelves first (broad bass/treble tilt) if requested
-    if opts.anchor_shelves && target_count >= 3 {
-        let error: Vec<f64> = target.iter().zip(current_meas.iter()).map(|(t, m)| t - m).collect();
-        let low_shelf = init_shelf(
-            &error,
-            freqs,
-            FilterType::LowShelf,
-            LOW_SHELF_FC_MIN,
-            LOW_SHELF_FC_MAX.min(opts.upper_limit_hz),
-            opts.max_boost_db,
-            opts.fs,
-        );
-        if low_shelf.gain.abs() > 0.3 {
-            filters.push(low_shelf);
-            current_meas = apply_bands_to_curve(meas, &filters, freqs, opts.fs);
-        }
-
-        if allow_high_shelf {
-            let err2: Vec<f64> = target.iter().zip(current_meas.iter()).map(|(t, m)| t - m).collect();
-            let high_shelf = init_shelf(
-                &err2,
-                freqs,
-                FilterType::HighShelf,
-                HIGH_SHELF_FC_MIN,
-                HIGH_SHELF_FC_MAX.min(opts.upper_limit_hz),
-                opts.max_boost_db,
-                opts.fs,
-            );
-            if high_shelf.gain.abs() > 0.3 {
-                filters.push(high_shelf);
-                current_meas = apply_bands_to_curve(meas, &filters, freqs, opts.fs);
-            }
-        }
-    }
-
-    // 2. Greedy peaking filter allocation by largest residual deviation (width * height)
-    let peaking_slots = target_count.saturating_sub(filters.len());
-    for _ in 0..peaking_slots {
-        let error: Vec<f64> = target.iter().zip(current_meas.iter()).map(|(t, m)| t - m).collect();
-        let peak = match find_largest_peak(&error, freqs, opts.upper_limit_hz, opts.max_boost_db) {
-            Some(p) if p.height >= 0.5 => p,
-            _ => break,
-        };
-
-        let fc = freqs[peak.index];
-        let raw_gain = if peak.is_positive { peak.height } else { -peak.height };
-        let gain = raw_gain.clamp(-12.0, opts.max_boost_db);
-        if gain.abs() < 0.05 {
-            break;
-        }
-        let bw = peak.width_octaves.max(0.15);
-        let q = (2.0f64.powf(bw).sqrt() / (2.0f64.powf(bw) - 1.0)).clamp(0.5, 10.0);
-
-        let band = BiquadBand::new(
-            FilterType::Peaking,
-            (fc * 10.0).round() / 10.0,
-            (gain * 10.0).round() / 10.0,
-            (q * 10.0).round() / 10.0,
-        );
-        filters.push(band);
-        current_meas = apply_bands_to_curve(meas, &filters, freqs, opts.fs);
-    }
-
-    // 3. Grid search optimization (2 passes)
-    for _pass in 0..2 {
-        for i in 0..filters.len() {
-            let mut others = filters.clone();
-            others.remove(i);
-            filters[i] = optimize_single_band(freqs, meas, target, &filters[i], &others, opts);
-        }
-    }
-
-    // 4. Pad with zero-gain peaking bands if under target_count
-    let pad_freqs: [f64; 7] = [105.0, 350.0, 1000.0, 2500.0, 4000.0, 8000.0, 12500.0];
-    while filters.len() < target_count {
-        let mut chosen = 1000.0f64.min(opts.upper_limit_hz);
-        for &pf in &pad_freqs {
-            if pf <= opts.upper_limit_hz
-                && !filters.iter().any(|b| (b.freq.log10() - pf.log10()).abs() < 0.1)
-            {
-                chosen = pf;
-                break;
-            }
-        }
-        filters.push(BiquadBand::new(FilterType::Peaking, chosen, 0.0, 1.414));
-    }
-
-    let filter_rank = |ft: FilterType| -> u8 {
-        match ft {
-            FilterType::LowShelf => 0,
-            FilterType::Peaking | FilterType::Bypass => 1,
-            FilterType::HighShelf => 2,
-        }
-    };
-    filters.sort_by(|a, b| {
-        filter_rank(a.filter_type)
-            .cmp(&filter_rank(b.filter_type))
-            .then_with(|| a.freq.partial_cmp(&b.freq).unwrap_or(std::cmp::Ordering::Equal))
-    });
-    for (i, b) in filters.iter_mut().enumerate() {
-        b.index = Some(i + 1);
-    }
-
-    filters
-}
-
-#[derive(Debug)]
-struct PeakInfo {
-    index: usize,
-    width_octaves: f64,
-    height: f64,
-    is_positive: bool,
-}
-
-fn find_largest_peak(
-    error: &[f64],
-    freqs: &[f64],
-    upper_limit_hz: f64,
-    max_boost_db: f64,
-) -> Option<PeakInfo> {
-    let mut best: Option<PeakInfo> = None;
-    let mut max_metric = 0.0;
-
-    for i in 1..error.len().saturating_sub(1) {
-        if freqs[i] > upper_limit_hz {
-            break;
-        }
-        let is_max = max_boost_db >= 0.5
-            && error[i] > error[i - 1]
-            && error[i] > error[i + 1]
-            && error[i] > 0.5;
-        let is_min = error[i] < error[i - 1] && error[i] < error[i + 1] && error[i] < -0.5;
-        if !is_max && !is_min {
-            continue;
-        }
-
-        let half_h = error[i].abs() / 2.0;
-        let mut left = i;
-        let mut right = i;
-        while left > 0 && error[left].abs() > half_h {
-            left -= 1;
-        }
-        while right < error.len() - 1 && error[right].abs() > half_h {
-            right += 1;
-        }
-
-        let width = if right > left {
-            (freqs[right] / freqs[left]).ln() / 2.0f64.ln()
-        } else {
-            0.15
-        };
-
-        let effective_height = if is_max {
-            error[i].min(max_boost_db)
-        } else {
-            error[i].abs().min(12.0)
-        };
-        let metric = width * effective_height;
-        if metric > max_metric {
-            max_metric = metric;
-            best = Some(PeakInfo {
-                index: i,
-                width_octaves: width,
-                height: effective_height,
-                is_positive: is_max,
-            });
-        }
-    }
-
-    best
-}
-
-fn init_shelf(
-    error: &[f64],
-    freqs: &[f64],
-    shelf_type: FilterType,
-    f_min: f64,
-    f_max: f64,
-    max_boost_db: f64,
-    fs: f64,
-) -> BiquadBand {
-    let min_idx = freqs.iter().position(|&f| f >= f_min).unwrap_or(0);
-    let max_idx = freqs
-        .iter()
-        .rposition(|&f| f <= f_max)
-        .unwrap_or(freqs.len() - 1)
-        .max(min_idx);
-
-    let mut best_idx = min_idx;
-    let mut best_avg = 0.0f64;
-
-    for i in min_idx..=max_idx {
-        let avg: f64 = if shelf_type == FilterType::LowShelf {
-            error[0..=i].iter().sum::<f64>() / (i + 1) as f64
-        } else {
-            error[i..error.len()].iter().sum::<f64>() / (error.len() - i) as f64
-        };
-        if avg.abs() > best_avg.abs() {
-            best_avg = avg;
-            best_idx = i;
-        }
-    }
-
-    let fc = freqs[best_idx];
-    let unit_filter = BiquadBand::new(shelf_type, fc, 1.0, 0.71);
-    let unit_resp = compute_composite_response(&[unit_filter], 0.0, freqs, fs);
-
-    let dot: f64 = error.iter().zip(unit_resp.iter()).map(|(e, r)| e * r).sum();
-    let norm: f64 = unit_resp.iter().map(|r| r * r).sum();
-
-    let gain = if norm > 0.001 {
-        (dot / norm).clamp(-12.0, max_boost_db)
-    } else {
-        0.0
-    };
-
-    BiquadBand::new(shelf_type, (fc * 10.0).round() / 10.0, (gain * 10.0).round() / 10.0, 0.71)
-}
-
-fn optimize_single_band(
-    freqs: &[f64],
-    meas: &[f64],
-    target: &[f64],
-    band: &BiquadBand,
-    others: &[BiquadBand],
-    opts: &FitOptions,
-) -> BiquadBand {
-    let base_resp = compute_composite_response(others, 0.0, freqs, opts.fs);
-    let ix_limit = freqs
-        .iter()
-        .position(|&f| f >= opts.upper_limit_hz)
-        .unwrap_or(freqs.len());
-
-    let mut best = band.clone();
-    best.gain = best.gain.clamp(-12.0, opts.max_boost_db);
-    let mut best_err = calc_error(freqs, meas, target, &base_resp, &best, ix_limit, opts.fs);
-
-    let fc_candidates: Vec<f64> = match band.filter_type {
-        FilterType::LowShelf => vec![60.0, 80.0, 105.0, 140.0, 180.0]
-            .into_iter()
-            .filter(|&f| f <= opts.upper_limit_hz)
-            .collect(),
-        FilterType::HighShelf => {
-            let mut list: Vec<f64> = vec![6000.0, 7000.0, 8500.0, 10000.0, 12000.0]
-                .into_iter()
-                .filter(|&f| f <= opts.upper_limit_hz)
-                .collect();
-            if list.is_empty() {
-                list.push(band.freq.min(opts.upper_limit_hz));
-            }
-            list
-        }
-        FilterType::Peaking => {
-            let mut f_list = Vec::new();
-            let f_end = (band.freq * 1.35).min(opts.upper_limit_hz);
-            let mut f = (band.freq * 0.75).max(20.0).min(f_end);
-            while f <= f_end {
-                f_list.push((f * 10.0).round() / 10.0);
-                f *= 1.10;
-            }
-            if f_list.is_empty() {
-                f_list.push(band.freq.min(opts.upper_limit_hz));
-            }
-            f_list
-        }
-        FilterType::Bypass => vec![band.freq],
-    };
-
-    let q_candidates: &[f64] = match band.filter_type {
-        FilterType::LowShelf | FilterType::HighShelf => &[0.5, 0.71, 1.0],
-        _ => &[0.71, 1.41, 2.5, 4.0],
-    };
-
-    let mut g_candidates: Vec<f64> = Vec::new();
-    let g_center = best.gain;
-    for &delta in &[-3.0, -1.5, -0.5, 0.0, 0.5, 1.5, 3.0] {
-        let cand_g = (g_center + delta).clamp(-12.0, opts.max_boost_db);
-        g_candidates.push((cand_g * 10.0).round() / 10.0);
-    }
-
-    for &fc in &fc_candidates {
-        for &q in q_candidates {
-            for &g in &g_candidates {
-                let candidate = BiquadBand::new(band.filter_type, fc, g, q);
-                let err = calc_error(freqs, meas, target, &base_resp, &candidate, ix_limit, opts.fs);
-                if err < best_err {
-                    best_err = err;
-                    best = candidate;
-                }
-            }
-        }
-    }
-
-    best
-}
-
-fn calc_error(
-    freqs: &[f64],
-    meas: &[f64],
-    target: &[f64],
-    base_resp: &[f64],
-    band: &BiquadBand,
-    ix_limit: usize,
-    fs: f64,
-) -> f64 {
-    let coeffs = calculate_rbj_biquad(band.filter_type, band.freq, band.gain, band.q, fs);
-    let mut sse = 0.0;
-
-    // Per-point SSE below upper_limit_hz
-    for i in 0..ix_limit {
-        let band_val = coeffs.response_at(freqs[i]);
-        let simulated = meas[i] + base_resp[i] + band_val;
-        let diff = target[i] - simulated;
-        sse += diff * diff;
-    }
-
-    // Mean energy collapse above upper_limit_hz (prevent overfitting treble coupler resonance)
-    if ix_limit < freqs.len() {
-        let count = freqs.len() - ix_limit;
-        let mut target_sum = 0.0;
-        let mut sim_sum = 0.0;
-        for i in ix_limit..freqs.len() {
-            let band_val = coeffs.response_at(freqs[i]);
-            target_sum += target[i];
-            sim_sum += meas[i] + base_resp[i] + band_val;
-        }
-        let diff = (target_sum - sim_sum) / count as f64;
-        sse += diff * diff * count as f64;
-    }
-
-    sse / freqs.len() as f64
-}
-
-fn apply_bands_to_curve(meas: &[f64], bands: &[BiquadBand], freqs: &[f64], fs: f64) -> Vec<f64> {
-    let resp = compute_composite_response(bands, 0.0, freqs, fs);
-    meas.iter().zip(resp.iter()).map(|(m, r)| m + r).collect()
 }
 
 // Built-in standard targets
