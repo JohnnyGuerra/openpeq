@@ -89,3 +89,51 @@ fn test_parse_wavelet_json() {
     assert_eq!(res.bands[0].filter_type, FilterType::LowShelf);
     assert_eq!(res.bands[1].filter_type, FilterType::Peaking);
 }
+
+#[test]
+fn test_parse_apo_bw_oct_and_peq_alias() {
+    let apo = r#"Preamp: -2.0 dB
+Filter 1: ON PEQ Fc 1000 Hz Gain -3.0 dB BW Oct 1.0
+Filter 2: ON LS Fc 80 Hz Gain +4.0 dB Q 0.71
+Filter 3: ON HS Fc 10000 Hz Gain +1.5 dB Q 0.71
+"#;
+    let res = parse_preset_permissive(apo).expect("Should parse APO with PEQ alias and BW Oct");
+    assert_eq!(res.bands.len(), 3);
+    assert_eq!(res.bands[0].filter_type, FilterType::Peaking);
+    assert!((res.bands[0].q - 1.4142).abs() < 0.01);
+    assert_eq!(res.bands[1].filter_type, FilterType::LowShelf);
+    assert_eq!(res.bands[2].filter_type, FilterType::HighShelf);
+}
+
+#[test]
+fn test_parse_unveil_eq_header_stereo_and_mixed_graphiceq() {
+    // Case A: Unveil EQ header with stereo Channel sections and a title line.
+    let unveil_stereo = r#"# Unveil EQ - 48000 Hz
+# My Headphones
+Channel: all
+Filter 1: ON PK Fc 1000 Hz Gain 1.0 dB Q 1.41
+Channel: L
+Filter 2: ON PK Fc 2000 Hz Gain 2.0 dB Q 1.41
+Channel: R
+Filter 3: ON PK Fc 3000 Hz Gain 3.0 dB Q 1.41
+"#;
+    let res = parse_preset_permissive(unveil_stereo).expect("Should parse Unveil EQ stereo file");
+    assert!(res.name.contains("My Headphones"));
+    assert!(!res.warnings.is_empty());
+    assert_eq!(res.target_curve.as_ref().map(|c| c.len()), Some(127));
+    // Only `all` + `left` bands populate `bands` (R is not duplicated).
+    assert_eq!(res.bands.len(), 2);
+
+    // Case B: Mixed inline GraphicEQ and parametric Filter lines.
+    let mixed = r#"GraphicEQ: 20 0.0; 1000 3.0; 20000 0.0
+Filter 1: ON PK Fc 1000 Hz Gain 2.0 dB Q 1.41
+"#;
+    let res = parse_preset_permissive(mixed).expect("Should parse mixed GraphicEQ + Filter APO");
+    assert!(!res.warnings.is_empty());
+    let curve = res.target_curve.expect("target_curve");
+    let pt = curve
+        .iter()
+        .min_by(|a, b| (a.0 - 1000.0).abs().total_cmp(&(b.0 - 1000.0).abs()))
+        .expect("curve should not be empty");
+    assert!((pt.1 - 5.0).abs() < 0.25);
+}
