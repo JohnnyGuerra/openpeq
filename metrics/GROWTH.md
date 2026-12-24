@@ -1,6 +1,6 @@
 # 📊 Growth & Analytics Dashboard: [JohnnyGuerra/openpeq](https://github.com/JohnnyGuerra/openpeq)
 
-> **Last Updated**: `2026-12-23 04:27:45 UTC`  
+> **Last Updated**: `2026-12-24 04:34:59 UTC`  
 > **Archival Status**: Traffic data is permanently retained and preserved beyond GitHub's 14-day deletion limit.
 
 ## 🌟 Repository Overview
@@ -60,7 +60,7 @@
 
 | Release | Asset | Downloads | Size | Published |
 | :--- | :--- | :---: | :---: | :---: |
-| `v0.4.0` | `dac-peq-linux-x86_64` | **1** | 1.69 MB | 2026-12-22 |
+| `v0.4.0` | `dac-peq-linux-x86_64` | **2** | 1.69 MB | 2026-12-22 |
 | `v0.4.0` | `dac-peq-macos-arm64` | **1** | 1.49 MB | 2026-12-22 |
 | `v0.4.0` | `dac-peq-macos-x86_64` | **1** | 1.53 MB | 2026-12-22 |
 | `v0.4.0` | `dac-peq-windows-x86_64.exe` | **2** | 1.18 MB | 2026-12-22 |
